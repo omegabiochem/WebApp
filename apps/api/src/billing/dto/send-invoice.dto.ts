@@ -5,6 +5,8 @@ import {
   IsOptional,
   IsString,
   MaxLength,
+  ArrayMaxSize,
+  ArrayNotEmpty,
 } from 'class-validator';
 
 export class SendInvoiceDto {
@@ -14,12 +16,15 @@ export class SendInvoiceDto {
 
   @IsOptional()
   @IsArray()
-  @IsEmail(
-    {},
-    {
-      each: true,
-    },
-  )
+  @ArrayNotEmpty()
+  @ArrayMaxSize(50)
+  @IsEmail({}, { each: true })
+  toEmails?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @IsEmail({}, { each: true })
   ccEmails?: string[];
 
   @IsOptional()
@@ -32,10 +37,6 @@ export class SendInvoiceDto {
   @MaxLength(5000)
   messageBody?: string;
 
-  /*
-   * SENT invoices require resend=true
-   * to avoid accidental duplicate sends.
-   */
   @IsOptional()
   @IsBoolean()
   resend?: boolean;

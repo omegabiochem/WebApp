@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 
+import { isEmail } from 'class-validator';
 import { Prisma, UserRole } from '@prisma/client';
 
 import type { Readable } from 'stream';
@@ -335,21 +336,33 @@ export class BillingEmailService {
      * Admin/frontdesk may override recipient explicitly
      * when necessary.
      */
-    const toEmail = this.normalizeEmail(dto.toEmail || invoice.billingEmail);
-
-    if (!toEmail) {
-      throw new BadRequestException(
-        'Invoice has no billing email. Provide toEmail.',
-      );
-    }
-
+    const toEmails = Array.from(
+      new Set(
+        (dto.toEmails ?? [dto.toEmail || invoice.billingEmail || ''])
+          .map((email) => this.normalizeEmail(email))
+          .filter(Boolean),
+      ),
+    );
     const ccEmails = Array.from(
       new Set(
         (dto.ccEmails ?? [])
           .map((email) => this.normalizeEmail(email))
           .filter(Boolean),
       ),
-    );
+    ).filter((email) => !toEmails.includes(email));
+    if (
+      !toEmails.length ||
+      [...toEmails, ...ccEmails].some((email) => !isEmail(email))
+    ) {
+      throw new BadRequestException(
+        'At least one valid To email and valid CC emails are required',
+      );
+    }
+    if (toEmails.length + ccEmails.length > 50) {
+      throw new BadRequestException('Maximum 50 recipients per invoice email');
+    }
+    // Postmark accepts comma-separated To recipients. Preserve all in history.
+    const toEmail = toEmails.join(', ');
 
     const subject =
       dto.subject?.trim() ||
