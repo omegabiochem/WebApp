@@ -476,6 +476,8 @@ type PriceForm = {
    * Values are stable pathogen/active keys.
    */
   combinationItemKeys: string[];
+  combinationExtraOptions: PricingOption[];
+  combinationCustomName: string;
 
   clientCode: string;
 
@@ -903,24 +905,23 @@ function unbilledDescription(item: UnbilledItem) {
   ).trim();
 }
 
-function unbilledCombinationItemKeys(item: UnbilledItem) {
+function unbilledCombinationOptions(item: UnbilledItem): PricingOption[] {
   const snapshot = item.sourceSnapshot ?? {};
-
   const rows = Array.isArray(snapshot.selectedPathogens)
     ? snapshot.selectedPathogens
     : Array.isArray(snapshot.selectedActives)
       ? snapshot.selectedActives
       : [];
-
-  return Array.from(
-    new Set(
-      rows
-        .map((row: any) =>
-          String(row?.itemKey ?? row?.key ?? row?.value ?? "").trim(),
-        )
-        .filter(Boolean),
-    ),
-  ).sort((a, b) => a.localeCompare(b));
+  const byKey = new Map<string, PricingOption>();
+  for (const row of rows) {
+    const value = normalizePricingKey(row?.itemKey ?? row?.key ?? row?.value);
+    if (!value) continue;
+    const label =
+      String(row?.itemLabel ?? row?.label ?? "").trim() ||
+      nice(value.replace(/^OTHER_/, ""));
+    if (!byKey.has(value)) byKey.set(value, { value, label });
+  }
+  return [...byKey.values()].sort((a, b) => a.value.localeCompare(b.value));
 }
 
 function billingSampleTypesFromSnapshot(snapshot?: Record<string, any> | null) {
@@ -1947,6 +1948,8 @@ export default function BillingDashboard() {
   const [priceForm, setPriceForm] = useState<PriceForm>({
     pricingMethod: "INDIVIDUAL",
     combinationItemKeys: [],
+    combinationExtraOptions: [],
+    combinationCustomName: "",
 
     clientCode: "",
     client: "",
@@ -2087,6 +2090,17 @@ export default function BillingDashboard() {
     [priceForm.formType],
   );
 
+  const combinationPricingOptions = useMemo(() => {
+    const byKey = new Map<string, PricingOption>();
+    for (const option of pricingItemOptions) {
+      if (option.value !== "OTHER") byKey.set(option.value, option);
+    }
+    for (const option of priceForm.combinationExtraOptions) {
+      if (!byKey.has(option.value)) byKey.set(option.value, option);
+    }
+    return [...byKey.values()];
+  }, [pricingItemOptions, priceForm.combinationExtraOptions]);
+
   const pricingSupportsItem = supportsPricingItem(priceForm.formType);
 
   const pricingRequiresItem = requiresPricingItem(priceForm.formType);
@@ -2103,12 +2117,8 @@ export default function BillingDashboard() {
       return null;
     }
 
-    const selectedOptions = pricingItemOptions
-      .filter(
-        (option) =>
-          option.value !== "OTHER" &&
-          priceForm.combinationItemKeys.includes(option.value),
-      )
+    const selectedOptions = combinationPricingOptions
+      .filter((option) => priceForm.combinationItemKeys.includes(option.value))
       .sort((a, b) => a.value.localeCompare(b.value));
 
     const itemKeys = selectedOptions.map((option) => option.value);
@@ -2212,7 +2222,7 @@ export default function BillingDashboard() {
     priceForm.customTestLabel,
     priceForm.effectiveFrom,
     pricingSupportsCombination,
-    pricingItemOptions,
+    combinationPricingOptions,
     prices,
   ]);
 
@@ -4869,9 +4879,12 @@ export default function BillingDashboard() {
     const formSupportsItem = supportsPricingItem(item.formType);
     const formSupportsCombination = supportsCombinationPricing(item.formType);
 
-    const combinationItemKeys = formSupportsCombination
-      ? unbilledCombinationItemKeys(item)
+    const combinationExtraOptions = formSupportsCombination
+      ? unbilledCombinationOptions(item)
       : [];
+    const combinationItemKeys = combinationExtraOptions.map(
+      (option) => option.value,
+    );
 
     const sourcePricingMethod: PricingMethod =
       formSupportsCombination &&
@@ -4903,6 +4916,8 @@ export default function BillingDashboard() {
        * these checkboxes are already selected automatically.
        */
       combinationItemKeys,
+      combinationExtraOptions,
+      combinationCustomName: "",
 
       clientCode: String(item.clientCode ?? "")
         .trim()
@@ -5038,6 +5053,26 @@ export default function BillingDashboard() {
     openEditPriceRule(rule);
   }
 
+  function addCustomCombinationItem() {
+    const label = priceForm.combinationCustomName.trim();
+    const normalized = normalizePricingKey(label);
+    if (!normalized || /^OTHER(?:_\d+)?$/.test(normalized)) {
+      toast.error("Enter the actual custom pathogen or active name");
+      return;
+    }
+    const value = `OTHER_${normalized}`;
+    setPriceForm((p) => ({
+      ...p,
+      combinationExtraOptions: p.combinationExtraOptions.some(
+        (o) => o.value === value,
+      )
+        ? p.combinationExtraOptions
+        : [...p.combinationExtraOptions, { value, label }],
+      combinationItemKeys: [...new Set([...p.combinationItemKeys, value])],
+      combinationCustomName: "",
+    }));
+  }
+
   async function createPriceRule(event: React.FormEvent) {
     event.preventDefault();
     if (!isManager) return;
@@ -5081,13 +5116,24 @@ export default function BillingDashboard() {
         return;
       }
 
-      const selectedOptions = pricingItemOptions
-        .filter(
-          (option) =>
-            option.value !== "OTHER" &&
-            priceForm.combinationItemKeys.includes(option.value),
+      const selectedOptions = combinationPricingOptions
+        .filter((option) =>
+          priceForm.combinationItemKeys.includes(option.value),
         )
         .sort((a, b) => a.value.localeCompare(b.value));
+
+      if (priceForm.combinationCustomName.trim()) {
+        toast.error("Add the custom item before creating the pricing rule");
+        return;
+      }
+      if (
+        selectedOptions.length !== new Set(priceForm.combinationItemKeys).size
+      ) {
+        toast.error(
+          "Some selected items are unavailable. Review the combination.",
+        );
+        return;
+      }
 
       if (selectedOptions.length < 2) {
         toast.error(
@@ -5204,6 +5250,10 @@ export default function BillingDashboard() {
         itemLabel: "",
 
         combinationItemKeys: [],
+
+        combinationExtraOptions: [],
+
+        combinationCustomName: "",
 
         customTestLabel: "",
         customItemLabel: "",
@@ -7699,6 +7749,8 @@ export default function BillingDashboard() {
                           ? p.pricingMethod
                           : "INDIVIDUAL",
                         combinationItemKeys: [],
+                        combinationExtraOptions: [],
+                        combinationCustomName: "",
 
                         testKey: "",
                         testLabel: "",
@@ -7733,6 +7785,8 @@ export default function BillingDashboard() {
                           ? p.pricingMethod
                           : "INDIVIDUAL",
                         combinationItemKeys: [],
+                        combinationExtraOptions: [],
+                        combinationCustomName: "",
 
                         testKey: "",
                         testLabel: "",
@@ -7930,49 +7984,78 @@ export default function BillingDashboard() {
 
                       <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-3">
                         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-                          {pricingItemOptions
-                            .filter((option) => option.value !== "OTHER")
-                            .map((option) => {
-                              const checked =
-                                priceForm.combinationItemKeys.includes(
-                                  option.value,
-                                );
-
-                              return (
-                                <label
-                                  key={option.value}
-                                  className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm transition ${
-                                    checked
-                                      ? "border-violet-300 bg-violet-50 text-violet-950"
-                                      : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
-                                  }`}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={(e) =>
-                                      setPriceForm((p) => ({
-                                        ...p,
-                                        combinationItemKeys: e.target.checked
-                                          ? Array.from(
-                                              new Set([
-                                                ...p.combinationItemKeys,
-                                                option.value,
-                                              ]),
-                                            )
-                                          : p.combinationItemKeys.filter(
-                                              (value) => value !== option.value,
-                                            ),
-                                      }))
-                                    }
-                                    className="h-4 w-4 rounded border-slate-300"
-                                  />
-
-                                  <span>{option.label}</span>
-                                </label>
+                          {combinationPricingOptions.map((option) => {
+                            const checked =
+                              priceForm.combinationItemKeys.includes(
+                                option.value,
                               );
-                            })}
+
+                            return (
+                              <label
+                                key={option.value}
+                                className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-sm transition ${
+                                  checked
+                                    ? "border-violet-300 bg-violet-50 text-violet-950"
+                                    : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setPriceForm((p) => ({
+                                      ...p,
+                                      combinationItemKeys: e.target.checked
+                                        ? Array.from(
+                                            new Set([
+                                              ...p.combinationItemKeys,
+                                              option.value,
+                                            ]),
+                                          )
+                                        : p.combinationItemKeys.filter(
+                                            (value) => value !== option.value,
+                                          ),
+                                    }))
+                                  }
+                                  className="h-4 w-4 rounded border-slate-300"
+                                />
+
+                                <span>{option.label}</span>
+                              </label>
+                            );
+                          })}
                         </div>
+                      </div>
+
+                      <div className="mt-3 flex flex-wrap items-end gap-2">
+                        <label className="min-w-[180px] flex-1">
+                          <span className="mb-1 block text-xs font-medium text-slate-600">
+                            Other / Custom {pricingItemName(priceForm.formType)}
+                          </span>
+                          <input
+                            value={priceForm.combinationCustomName}
+                            onChange={(e) =>
+                              setPriceForm((p) => ({
+                                ...p,
+                                combinationCustomName: e.target.value,
+                              }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addCustomCombinationItem();
+                              }
+                            }}
+                            className="h-10 w-full rounded-lg border border-slate-300 px-3 text-sm"
+                            placeholder="Enter exact custom name"
+                          />
+                        </label>
+                        <Button
+                          variant="secondary"
+                          onClick={addCustomCombinationItem}
+                        >
+                          <Plus className="h-4 w-4" /> Add custom item
+                        </Button>
                       </div>
 
                       <div className="mt-1 text-[11px] leading-4 text-slate-500">
