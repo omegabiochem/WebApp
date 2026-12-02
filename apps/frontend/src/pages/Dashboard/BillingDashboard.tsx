@@ -3931,23 +3931,29 @@ export default function BillingDashboard() {
       return;
     }
 
-    const defaultEmail = invoiceDetail.billingEmail ?? "";
-    const toEmail = actionDialog.toEmail.trim();
-
-    if (!toEmail && !defaultEmail) {
-      toast.error("Recipient email is required");
-      return;
-    }
-
-    const ccEmails = (actionDialog.ccEmails ?? [])
-      .map((email) => email.trim())
-      .filter(Boolean);
+    const toEmails = Array.from(
+      new Set(
+        actionDialog.toEmail
+          .split(/[,;\n]+/)
+          .map((email) => email.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
+    const ccEmails = Array.from(
+      new Set(
+        (actionDialog.ccEmails ?? [])
+          .flatMap((value) => value.split(/[,;\n]+/))
+          .map((email) => email.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
     if (
-      [toEmail || defaultEmail, ...ccEmails].some(
+      !toEmails.length ||
+      [...toEmails, ...ccEmails].some(
         (email) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),
       )
     ) {
-      toast.error("Enter valid recipient and CC email addresses");
+      toast.error("Enter at least one valid To email and valid CC addresses");
       return;
     }
 
@@ -3966,11 +3972,8 @@ export default function BillingDashboard() {
         {
           method: "POST",
           body: JSON.stringify({
-            ...(toEmail ? { toEmail } : {}),
-            ccEmails: ccEmails.filter(
-              (email) =>
-                email.toLowerCase() !== (toEmail || defaultEmail).toLowerCase(),
-            ),
+            toEmails,
+            ccEmails: ccEmails.filter((email) => !toEmails.includes(email)),
             resend: isResend,
           }),
         },
@@ -11282,8 +11285,8 @@ export default function BillingDashboard() {
                       Previously used emails
                     </div>
                     <p className="mt-1 text-xs text-slate-500">
-                      Add an address as a CC recipient, or as the primary
-                      recipient when that field is empty.
+                      Choose To or CC for each address. You can also type new
+                      addresses below.
                     </p>
                     {usedBillingEmails.length === 0 ? (
                       <p className="mt-3 text-sm text-slate-500">
@@ -11292,12 +11295,6 @@ export default function BillingDashboard() {
                     ) : (
                       <ul className="mt-3 max-h-48 space-y-2 overflow-y-auto">
                         {usedBillingEmails.map((email) => {
-                          const selected =
-                            actionDialog.toEmail.trim().toLowerCase() ===
-                              email.toLowerCase() ||
-                            (actionDialog.ccEmails ?? []).some(
-                              (cc) => cc.toLowerCase() === email.toLowerCase(),
-                            );
                           return (
                             <li
                               key={email.toLowerCase()}
@@ -11306,40 +11303,44 @@ export default function BillingDashboard() {
                               <span className="min-w-0 break-all text-sm text-slate-700">
                                 {email}
                               </span>
-                              <button
-                                type="button"
-                                disabled={!!working || selected}
-                                aria-label={`Add ${email} as recipient`}
-                                onClick={() =>
-                                  setActionDialog((current) =>
-                                    current?.kind === "SEND"
-                                      ? current.toEmail.trim()
-                                        ? {
-                                            ...current,
-                                            ccEmails: [
-                                              ...(
-                                                current.ccEmails ?? []
-                                              ).filter(
-                                                (cc) =>
-                                                  cc.toLowerCase() !==
-                                                  email.toLowerCase(),
-                                              ),
-                                              email,
-                                            ],
-                                          }
-                                        : { ...current, toEmail: email }
-                                      : current,
-                                  )
-                                }
-                                className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                              >
-                                {selected ? (
-                                  <CheckCircle2 className="h-3.5 w-3.5" />
-                                ) : (
-                                  <Plus className="h-3.5 w-3.5" />
-                                )}
-                                {selected ? "Added" : "Add"}
-                              </button>
+                              <div className="flex gap-2">
+                                {(["To", "CC"] as const).map((target) => (
+                                  <button
+                                    key={target}
+                                    type="button"
+                                    disabled={!!working}
+                                    onClick={() =>
+                                      setActionDialog((current) => {
+                                        if (current?.kind !== "SEND")
+                                          return current;
+                                        const key = email.toLowerCase();
+                                        const to = current.toEmail
+                                          .split(/[,;\n]+/)
+                                          .map((x) => x.trim())
+                                          .filter(
+                                            (x) => x && x.toLowerCase() !== key,
+                                          );
+                                        const cc = (current.ccEmails ?? [])
+                                          .flatMap((x) => x.split(/[,;\n]+/))
+                                          .map((x) => x.trim())
+                                          .filter(
+                                            (x) => x && x.toLowerCase() !== key,
+                                          );
+                                        if (target === "To") to.push(email);
+                                        else cc.push(email);
+                                        return {
+                                          ...current,
+                                          toEmail: to.join(", "),
+                                          ccEmails: cc,
+                                        };
+                                      })
+                                    }
+                                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50"
+                                  >
+                                    + {target}
+                                  </button>
+                                ))}
+                              </div>
                             </li>
                           );
                         })}
@@ -11349,11 +11350,11 @@ export default function BillingDashboard() {
 
                   <label className="block">
                     <span className="mb-1.5 block text-xs font-semibold text-slate-600">
-                      Recipient Email
+                      To recipients (comma separated)
                     </span>
                     <input
                       autoFocus
-                      type="email"
+                      type="text"
                       value={actionDialog.toEmail}
                       onChange={(e) =>
                         setActionDialog({
