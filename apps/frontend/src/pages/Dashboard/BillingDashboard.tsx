@@ -1922,6 +1922,14 @@ export default function BillingDashboard() {
       rows: Array<{ month: string; rate: number; amount: string }>;
       automatic: boolean;
       blocker: string | null;
+      carryForwardConflicts?: Array<{
+        lineId: string;
+        invoiceId: string;
+        invoiceNumber: string;
+        status: BillingInvoiceStatus;
+        amount: string;
+        description: string;
+      }>;
       lastBilledMonth: string | null;
     }>(null);
   const [revisionInterestSelected, setRevisionInterestSelected] = useState<
@@ -3326,6 +3334,8 @@ export default function BillingDashboard() {
       !invoiceDetail ||
       !revisionInterestPreview ||
       revisionInterestPreview.invoiceId !== invoiceDetail.id ||
+      revisionInterestPreview.month !== revisionInterestMonth ||
+      !!revisionInterestPreview.blocker ||
       !isManager
     )
       return;
@@ -10768,6 +10778,51 @@ export default function BillingDashboard() {
                                             {preview.blocker}
                                           </p>
                                         )}
+                                        {(
+                                          preview.carryForwardConflicts ?? []
+                                        ).map((conflict) => (
+                                          <div
+                                            key={conflict.lineId}
+                                            className="rounded-lg border border-rose-200 bg-rose-50 p-3 space-y-2"
+                                          >
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <span className="font-semibold">
+                                                {conflict.invoiceNumber}
+                                              </span>
+                                              <span
+                                                className={`rounded px-2 py-1 text-xs ${statusClass(conflict.status)}`}
+                                              >
+                                                {conflict.status}
+                                              </span>
+                                            </div>
+                                            <div>
+                                              Carried charge (including any
+                                              interest):{" "}
+                                              <b>{money(conflict.amount)}</b>
+                                            </div>
+                                            <div className="text-xs text-slate-600">
+                                              {previousMonthChargeDisplay(
+                                                conflict.description,
+                                              )}
+                                            </div>
+                                            <p className="text-xs text-rose-800">
+                                              {conflict.status === "DRAFT"
+                                                ? "If this import was unintended, open the destination and remove only the matching outstanding balance line. Then reopen this revision and recalculate interest."
+                                                : "This destination is finalized. Reconcile the existing charge before issuing a new revision; do not delete payment history."}
+                                            </p>
+                                            <Button
+                                              variant="secondary"
+                                              disabled={!!working}
+                                              onClick={() =>
+                                                void openInvoice(
+                                                  conflict.invoiceId,
+                                                )
+                                              }
+                                            >
+                                              View destination invoice
+                                            </Button>
+                                          </div>
+                                        ))}
                                         {!preview.automatic && (
                                           <p className="text-amber-800">
                                             Payment dates or previous interest

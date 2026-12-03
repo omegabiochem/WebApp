@@ -683,10 +683,18 @@ export class BillingPaymentService {
       Prisma.Decimal.max(0, balance),
       lastBilledMonth,
     );
-    // A real external carry-forward must be reconciled, not silently bypassed.
-    const external = await tx.billingManualInvoiceLine.findFirst({
+    // Match all source versions, and exclude all destinations belonging to
+    // this same revision family (including draft versions).
+    const versions = await tx.billingInvoice.findMany({
       where: {
-        OR: family.flatMap((v) => [
+        clientCode: target.clientCode,
+        OR: [{ id: root }, { revisionOfInvoiceId: root }],
+      },
+      select: { id: true, invoiceNumber: true },
+    });
+    const externalRows = await tx.billingManualInvoiceLine.findMany({
+      where: {
+        OR: versions.flatMap((v) => [
           {
             description: {
               startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
@@ -696,19 +704,36 @@ export class BillingPaymentService {
             description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
           },
         ]),
-        invoiceId: { notIn: [...family.map((v) => v.id), target.id] },
+        invoiceId: { notIn: versions.map((v) => v.id) },
         invoice: { status: { not: 'VOID' } },
       },
+      select: {
+        id: true,
+        description: true,
+        amount: true,
+        invoiceId: true,
+        invoice: { select: { invoiceNumber: true, status: true } },
+      },
+      orderBy: { createdAt: 'asc' },
     });
-    const blocker = external
-      ? 'Balance already carried to another invoice; reconcile that invoice first.'
-      : hasDraftInterest
-        ? 'Interest lines differ from the sent invoice. Remove newly added draft interest before recalculating.'
-        : !target.total.eq(balance)
-          ? 'Apply all completed payments and reconcile the draft total before adding interest.'
-          : balance.lte(0)
-            ? 'No outstanding balance remains.'
-            : null;
+    const carryForwardConflicts = externalRows.map((row) => ({
+      lineId: row.id,
+      invoiceId: row.invoiceId,
+      invoiceNumber: row.invoice.invoiceNumber ?? row.invoiceId,
+      status: row.invoice.status,
+      amount: row.amount.toFixed(2),
+      description: row.description,
+    }));
+    const blocker =
+      carryForwardConflicts.length > 0
+        ? 'A carry-forward line exists on another invoice. Review the destination below before applying interest.'
+        : hasDraftInterest
+          ? 'Interest lines differ from the sent invoice. Remove newly added draft interest before recalculating.'
+          : !target.total.eq(balance)
+            ? 'Apply all completed payments and reconcile the draft total before adding interest.'
+            : balance.lte(0)
+              ? 'No outstanding balance remains.'
+              : null;
     return {
       target,
       source,
@@ -719,6 +744,7 @@ export class BillingPaymentService {
       lastBilledMonth,
       suggestion,
       blocker,
+      carryForwardConflicts,
     };
   }
 
@@ -736,6 +762,7 @@ export class BillingPaymentService {
       rows: c.suggestion.breakdown,
       automatic: c.automatic,
       blocker: c.blocker,
+      carryForwardConflicts: c.carryForwardConflicts,
       lastBilledMonth: c.lastBilledMonth ?? null,
     };
   }
