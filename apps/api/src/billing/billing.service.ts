@@ -4877,6 +4877,15 @@ export class BillingService {
       }
 
       const storedDescription = String(existing.description ?? '');
+      if (
+        /^Previous Month Pending:\s*(?:Outstanding Invoice \[|Previous Month Outstanding Balance)/i.test(
+          storedDescription,
+        )
+      ) {
+        throw new BadRequestException(
+          'Remove and re-add the outstanding balance to change interest',
+        );
+      }
       const isPreviousMonthReportLine =
         invoice.invoiceKind === 'REPORT' &&
         storedDescription.startsWith(PREVIOUS_MONTH_MANUAL_PREFIX);
@@ -5036,7 +5045,8 @@ export class BillingService {
         const storedDescription = String(existing.description ?? '');
         const allowedReportManualLine =
           storedDescription.startsWith(PREVIOUS_MONTH_MANUAL_PREFIX) ||
-          storedDescription.startsWith(CUSTOM_CHARGE_PREFIX);
+          storedDescription.startsWith(CUSTOM_CHARGE_PREFIX) ||
+          storedDescription.startsWith('Completed Payment: ');
 
         if (!allowedReportManualLine) {
           throw new BadRequestException(
@@ -6822,7 +6832,10 @@ export class BillingService {
     });
     const usedEmailMap = new Map<string, string>();
     const addUsedEmail = (value: unknown) => {
-      if (Array.isArray(value)) { value.forEach(addUsedEmail); return; }
+      if (Array.isArray(value)) {
+        value.forEach(addUsedEmail);
+        return;
+      }
       if (typeof value !== 'string') return;
       for (const part of value.split(/[;,\n]+/)) {
         const email = part.trim();
