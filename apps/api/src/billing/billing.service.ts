@@ -20,6 +20,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import { getRequestContext } from '../common/request-context';
 
 import { BillingPricingService } from './billing-pricing.service';
+import { activeCarryForwardRows } from './billing-payment.service';
 import { GenerateInvoicesDto } from './dto/generate-invoices.dto';
 import { UpdateInvoiceLineDto } from './dto/update-invoice-line.dto';
 import { UpdateInvoiceDraftDto } from './dto/update-invoice-draft.dto';
@@ -5568,6 +5569,20 @@ export class BillingService {
         throw new BadRequestException('Invoice total cannot be negative');
       }
 
+      // A source revision cannot be issued while its debt remains on another invoice.
+      if (invoice.revisionOfInvoiceId) {
+        const root = invoice.revisionOfInvoiceId;
+        const versions = await tx.billingInvoice.findMany({
+          where: { OR: [{ id: root }, { revisionOfInvoiceId: root }] },
+          select: { id: true, invoiceNumber: true },
+        });
+        if ((await activeCarryForwardRows(tx, versions)).length) {
+          throw new BadRequestException(
+            'Outstanding balance is still carried to another invoice. Send the corrected destination revision before confirming this source revision.',
+          );
+        }
+      }
+
       // Revalidate the basis of newly added interest if other draft charges changed.
       if (invoice.revisionOfInvoiceId) {
         const prefix = 'Previous Month Pending: Interest on outstanding ';
@@ -6023,22 +6038,8 @@ export class BillingService {
           },
           select: { id: true, invoiceNumber: true },
         });
-        const carried = await tx.billingManualInvoiceLine.findFirst({
-          where: {
-            OR: familyVersions.flatMap((v) => [
-              {
-                description: {
-                  startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
-                },
-              },
-              {
-                description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
-              },
-            ]),
-            invoice: { status: { not: 'VOID' } },
-          },
-        });
-        if (carried)
+        const carried = await activeCarryForwardRows(tx, familyVersions);
+        if (carried.length)
           throw new BadRequestException(
             'This outstanding balance has already been carried to another invoice. Resolve that carry-forward before creating a revision.',
           );

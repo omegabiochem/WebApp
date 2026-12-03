@@ -1929,6 +1929,12 @@ export default function BillingDashboard() {
         status: BillingInvoiceStatus;
         amount: string;
         description: string;
+        openRevision?: {
+          id: string;
+          invoiceNumber: string;
+          status: BillingInvoiceStatus;
+        } | null;
+        paymentReview?: boolean;
       }>;
       lastBilledMonth: string | null;
     }>(null);
@@ -1938,6 +1944,9 @@ export default function BillingDashboard() {
   const [revisionInterestOverrides, setRevisionInterestOverrides] = useState<
     Record<string, string>
   >({});
+  const [revisionInterestBase, setRevisionInterestBase] = useState<
+    string | null
+  >(null);
   const [revisionInterestReason, setRevisionInterestReason] = useState("");
   const [revisionInterestError, setRevisionInterestError] = useState("");
 
@@ -3315,6 +3324,7 @@ export default function BillingDashboard() {
     setRevisionInterestPreview(null);
     setRevisionInterestError("");
     setRevisionInterestOverrides({});
+    setRevisionInterestBase(null);
     setRevisionInterestReason("");
     try {
       const result = await api<NonNullable<typeof revisionInterestPreview>>(
@@ -3354,6 +3364,9 @@ export default function BillingDashboard() {
           ),
           reason: revisionInterestReason,
           expectedBalance: revisionInterestPreview.balance,
+          ...(revisionInterestBase !== null
+            ? { interestBase: revisionInterestBase }
+            : {}),
         }),
       });
       setRevisionInterestPreview(null);
@@ -10736,9 +10749,22 @@ export default function BillingDashboard() {
                                   invoiceDetail.id &&
                                   (() => {
                                     const preview = revisionInterestPreview;
-                                    let running = Math.round(
+                                    const baseText =
+                                      revisionInterestBase ?? preview.balance;
+                                    const baseCents = Math.round(
+                                      Number(baseText) * 100,
+                                    );
+                                    const actualCents = Math.round(
                                       Number(preview.balance) * 100,
                                     );
+                                    const validBase =
+                                      /^\d+(?:\.\d{1,2})?$/.test(baseText) &&
+                                      Number.isSafeInteger(baseCents) &&
+                                      baseCents > 0 &&
+                                      baseCents <= actualCents;
+                                    const baseChanged =
+                                      baseCents !== actualCents;
+                                    let running = validBase ? baseCents : 0;
                                     const rows = preview.rows.map((row) => {
                                       const selected =
                                         revisionInterestSelected.includes(
@@ -10755,8 +10781,7 @@ export default function BillingDashboard() {
                                       return { ...row, selected, cents };
                                     });
                                     const interest =
-                                      running -
-                                      Math.round(Number(preview.balance) * 100);
+                                      running - (validBase ? baseCents : 0);
                                     return (
                                       <div className="rounded-lg border border-rose-200 bg-white p-3 space-y-2 text-sm">
                                         <div>
@@ -10772,7 +10797,64 @@ export default function BillingDashboard() {
                                         <div>
                                           Outstanding balance:{" "}
                                           <b>{money(preview.balance)}</b>
+                                          <button
+                                            type="button"
+                                            className="ml-2 text-rose-700 underline"
+                                            disabled={!!working}
+                                            onClick={() =>
+                                              setRevisionInterestBase(
+                                                preview.balance,
+                                              )
+                                            }
+                                          >
+                                            Edit calculation balance
+                                          </button>
                                         </div>
+                                        {revisionInterestBase !== null && (
+                                          <div className="rounded border border-rose-200 p-2 space-y-1">
+                                            <label className="block text-xs font-medium">
+                                              Balance used for interest ($)
+                                              <input
+                                                type="number"
+                                                min="0.01"
+                                                max={preview.balance}
+                                                step="0.01"
+                                                className="block w-full rounded border px-2 py-1"
+                                                value={revisionInterestBase}
+                                                disabled={!!working}
+                                                onChange={(e) =>
+                                                  setRevisionInterestBase(
+                                                    e.target.value,
+                                                  )
+                                                }
+                                              />
+                                            </label>
+                                            <button
+                                              type="button"
+                                              className="text-xs underline"
+                                              disabled={!!working}
+                                              onClick={() =>
+                                                setRevisionInterestBase(null)
+                                              }
+                                            >
+                                              Reset to actual balance
+                                            </button>
+                                            <p className="text-xs text-slate-600">
+                                              Only interest is recalculated. The
+                                              actual unpaid principal is
+                                              unchanged. Approval reason
+                                              required for a changed balance.
+                                            </p>
+                                            {!validBase && (
+                                              <p className="text-xs text-rose-800">
+                                                Enter a positive amount no
+                                                greater than{" "}
+                                                {money(preview.balance)}, with
+                                                at most two decimal places.
+                                              </p>
+                                            )}
+                                          </div>
+                                        )}
                                         {preview.blocker && (
                                           <p className="text-rose-800 font-semibold">
                                             {preview.blocker}
@@ -10808,7 +10890,9 @@ export default function BillingDashboard() {
                                             <p className="text-xs text-rose-800">
                                               {conflict.status === "DRAFT"
                                                 ? "If this import was unintended, open the destination and remove only the matching outstanding balance line. Then reopen this revision and recalculate interest."
-                                                : "This destination is finalized. Reconcile the existing charge before issuing a new revision; do not delete payment history."}
+                                                : conflict.paymentReview
+                                                  ? "The destination has payments. Review their allocation with accounting before returning the balance; automatic reconciliation is blocked."
+                                                  : "Create or open a destination revision, remove the matching outstanding balance, confirm and send the corrected revision. Then return here and recalculate interest."}
                                             </p>
                                             <Button
                                               variant="secondary"
@@ -10821,6 +10905,33 @@ export default function BillingDashboard() {
                                             >
                                               View destination invoice
                                             </Button>
+                                            {conflict.openRevision && (
+                                              <div className="space-y-1 text-xs">
+                                                <p>
+                                                  Open revision:{" "}
+                                                  {
+                                                    conflict.openRevision
+                                                      .invoiceNumber
+                                                  }{" "}
+                                                  (
+                                                  {conflict.openRevision.status}
+                                                  ). Reconciliation is not
+                                                  effective until the corrected
+                                                  revision is SENT.
+                                                </p>
+                                                <Button
+                                                  variant="secondary"
+                                                  disabled={!!working}
+                                                  onClick={() =>
+                                                    void openInvoice(
+                                                      conflict.openRevision!.id,
+                                                    )
+                                                  }
+                                                >
+                                                  View destination revision
+                                                </Button>
+                                              </div>
+                                            )}
                                           </div>
                                         ))}
                                         {!preview.automatic && (
@@ -10892,10 +11003,10 @@ export default function BillingDashboard() {
                                           </div>
                                         ))}
                                         <label className="block text-xs">
-                                          Approval reason (required for
-                                          overrides, skipped months or
-                                          historical review; skipped earlier
-                                          months are treated as waived)
+                                          Approval reason (required for balance
+                                          overrides, amount overrides, skipped
+                                          months or historical review; skipped
+                                          earlier months are treated as waived)
                                           <input
                                             className="block w-full rounded border px-2 py-1"
                                             value={revisionInterestReason}
@@ -10909,7 +11020,10 @@ export default function BillingDashboard() {
                                         <div className="font-semibold text-rose-800">
                                           Additional interest:{" "}
                                           {money(interest / 100)} · Revised
-                                          total: {money(running / 100)}
+                                          total:{" "}
+                                          {money(
+                                            (actualCents + interest) / 100,
+                                          )}
                                         </div>
                                         <button
                                           type="button"
@@ -10917,6 +11031,7 @@ export default function BillingDashboard() {
                                           disabled={
                                             !!working ||
                                             !!preview.blocker ||
+                                            !validBase ||
                                             !revisionInterestSelected.length ||
                                             !Number.isFinite(interest) ||
                                             interest <= 0 ||
@@ -10927,6 +11042,7 @@ export default function BillingDashboard() {
                                                   r.cents <= 0),
                                             ) ||
                                             ((!preview.automatic ||
+                                              baseChanged ||
                                               rows.some(
                                                 (r) =>
                                                   !r.selected ||
