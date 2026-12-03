@@ -587,7 +587,7 @@ function previousMonthChargeDisplay(description: string | null | undefined) {
 }
 
 function isOutstandingCarryForward(description: string | null | undefined) {
-  return /^Previous Month Pending:\s*(?:Outstanding Invoice \[[^\]]+\]|Previous Month Outstanding Balance\s*[–-]\s*Invoice)/i.test(
+  return /^Previous Month Pending:\s*(?:Outstanding Invoice \[[^\]]+\]|Previous Month Outstanding Balance\s*[–-]\s*Invoice|Interest on outstanding )/i.test(
     String(description ?? ""),
   );
 }
@@ -1877,6 +1877,7 @@ export default function BillingDashboard() {
   const [paymentSummary, setPaymentSummary] =
     useState<InvoicePaymentSummary | null>(null);
   const [paymentLoading, setPaymentLoading] = useState(false);
+  const [editingPaymentId, setEditingPaymentId] = useState<string | null>(null);
   const [paymentAmount, setPaymentAmount] = useState("");
   const [paymentDate, setPaymentDate] = useState(todayDateInput());
   const [paymentMethod, setPaymentMethod] = useState("ACH");
@@ -1893,10 +1894,16 @@ export default function BillingDashboard() {
       total: string;
       paid: string;
       balance: string;
-      daysSinceSent: number;
+      sameFamily: boolean;
+      interestMonth: string;
+      originalDueDate: string | null;
+      automaticInterestAllowed: boolean;
       suggestedInterestRate: number;
+      suggestedInterestAmount: string;
+      interestBreakdown: Array<{ month: string; rate: number; amount: string }>;
     }>
   >([]);
+  const [priorInterestMonth, setPriorInterestMonth] = useState("");
   const [priorInterest, setPriorInterest] = useState<
     Record<string, { enabled: boolean; rate: string }>
   >({});
@@ -3155,6 +3162,24 @@ export default function BillingDashboard() {
     }
   }
 
+  function cancelPaymentEdit() {
+    setEditingPaymentId(null);
+    setPaymentAmount("");
+    setPaymentDate(todayDateInput());
+    setPaymentMethod("ACH");
+    setPaymentReference("");
+    setPaymentNotes("");
+  }
+
+  function editPayment(payment: InvoicePaymentSummary["payments"][number]) {
+    setEditingPaymentId(payment.id);
+    setPaymentAmount(payment.amount);
+    setPaymentDate(payment.paidAt.slice(0, 10));
+    setPaymentMethod(payment.method);
+    setPaymentReference(payment.reference ?? "");
+    setPaymentNotes(payment.notes ?? "");
+  }
+
   async function recordPayment() {
     if (!invoiceDetail || !isManager) return;
     const amount = Number(paymentAmount);
@@ -3162,29 +3187,40 @@ export default function BillingDashboard() {
       !Number.isFinite(amount) ||
       amount <= 0 ||
       Math.abs(Math.round(amount * 100) - amount * 100) > 0.000001 ||
-      amount > Number(paymentSummary?.balance ?? 0)
+      amount >
+        Number(paymentSummary?.balance ?? 0) +
+          Number(
+            paymentSummary?.payments.find((p) => p.id === editingPaymentId)
+              ?.amount ?? 0,
+          )
     ) {
       toast.error(
         "Enter a valid payment amount not exceeding the outstanding balance.",
       );
       return;
     }
+    const reason = editingPaymentId
+      ? window.prompt("Reason for editing this payment (required):")
+      : null;
+    if (editingPaymentId && !reason?.trim()) return;
     setWorking("RECORD_PAYMENT");
     try {
-      await api(`/billing/invoices/${invoiceDetail.id}/payments`, {
-        method: "POST",
-        body: JSON.stringify({
-          amount: paymentAmount,
-          paidAt: `${paymentDate}T12:00:00`,
-          method: paymentMethod,
-          reference: paymentReference,
-          notes: paymentNotes,
-        }),
-      });
-      toast.success("Payment recorded");
-      setPaymentAmount("");
-      setPaymentReference("");
-      setPaymentNotes("");
+      await api(
+        `/billing/invoices/${invoiceDetail.id}/payments${editingPaymentId ? `/${editingPaymentId}` : ""}`,
+        {
+          method: editingPaymentId ? "PATCH" : "POST",
+          body: JSON.stringify({
+            amount: paymentAmount,
+            paidAt: `${paymentDate}T12:00:00`,
+            method: paymentMethod,
+            reference: paymentReference,
+            notes: paymentNotes,
+            ...(editingPaymentId ? { reason: reason?.trim() } : {}),
+          }),
+        },
+      );
+      toast.success(editingPaymentId ? "Payment updated" : "Payment recorded");
+      cancelPaymentEdit();
       await fetchPaymentSummary(invoiceDetail.id);
     } catch (error: any) {
       toast.error(extractMessage(error));
@@ -3196,7 +3232,7 @@ export default function BillingDashboard() {
   async function reversePayment(paymentId: string) {
     if (!invoiceDetail || !isManager) return;
     const reason = window.prompt(
-      "Reason for reversing this payment (required):",
+      "Reason for deleting (reversing) this payment (required). The original record will remain in history:",
     );
     if (!reason?.trim()) return;
     setReversingPaymentId(paymentId);
@@ -3208,7 +3244,10 @@ export default function BillingDashboard() {
           body: JSON.stringify({ reason: reason.trim() }),
         },
       );
-      toast.success("Payment reversed");
+      toast.success(
+        "Payment deleted from active balance; audit history retained",
+      );
+      if (editingPaymentId === paymentId) cancelPaymentEdit();
       await fetchPaymentSummary(invoiceDetail.id);
     } catch (error: any) {
       toast.error(extractMessage(error));
@@ -3217,7 +3256,7 @@ export default function BillingDashboard() {
     }
   }
 
-  async function loadPriorOutstanding(id: string) {
+  async function loadPriorOutstanding(id: string, month = priorInterestMonth) {
     setLoadingPriorOutstanding(true);
     try {
       const data = await api<{
@@ -3227,10 +3266,21 @@ export default function BillingDashboard() {
           total: string;
           paid: string;
           balance: string;
-          daysSinceSent: number;
+          sameFamily: boolean;
+          interestMonth: string;
+          originalDueDate: string | null;
+          automaticInterestAllowed: boolean;
           suggestedInterestRate: number;
+          suggestedInterestAmount: string;
+          interestBreakdown: Array<{
+            month: string;
+            rate: number;
+            amount: string;
+          }>;
         }>;
-      }>(`/billing/invoices/${id}/outstanding-previous`);
+      }>(
+        `/billing/invoices/${id}/outstanding-previous${month ? `?interestMonth=${encodeURIComponent(month)}` : ""}`,
+      );
       setPriorOutstanding(data.items ?? []);
       setPriorInterest({});
     } catch (error: any) {
@@ -3249,7 +3299,11 @@ export default function BillingDashboard() {
         body: JSON.stringify({
           sourceInvoiceId,
           addInterest: priorInterest[sourceInvoiceId]?.enabled === true,
-          ...(priorInterest[sourceInvoiceId]?.enabled
+          interestMonth: priorOutstanding.find(
+            (item) => item.invoiceId === sourceInvoiceId,
+          )?.interestMonth,
+          ...(priorInterest[sourceInvoiceId]?.enabled &&
+          priorInterest[sourceInvoiceId].rate.trim() !== ""
             ? { interestRate: Number(priorInterest[sourceInvoiceId].rate) }
             : {}),
         }),
@@ -3266,6 +3320,7 @@ export default function BillingDashboard() {
   }
 
   async function openInvoice(id: string) {
+    cancelPaymentEdit();
     setSelectedInvoiceId(id);
     setPaymentSummary(null);
     setDetailLoading(true);
@@ -9323,10 +9378,17 @@ export default function BillingDashboard() {
                                         setShowLastMonthPicker(false);
                                         setShowManualLastMonthCharge(false);
                                         setShowCustomCharge(false);
-                                        if (next)
+                                        if (next) {
+                                          const month =
+                                            invoiceDetail.revisionOfInvoiceId
+                                              ? todayDateInput().slice(0, 7)
+                                              : "";
+                                          setPriorInterestMonth(month);
                                           void loadPriorOutstanding(
                                             invoiceDetail.id,
+                                            month,
                                           );
+                                        }
                                       }}
                                       disabled={!!working}
                                       className="inline-flex items-center gap-1.5 rounded-lg border border-orange-300 bg-white px-3 py-2 text-xs font-semibold text-orange-900 hover:bg-orange-50 disabled:opacity-50"
@@ -9372,14 +9434,36 @@ export default function BillingDashboard() {
                                 isManager && (
                                   <div className="mt-4 rounded-xl border border-orange-200 bg-white p-4">
                                     <h4 className="text-sm font-semibold text-slate-900">
-                                      Outstanding invoices from earlier months
+                                      Outstanding invoices and revision interest
                                     </h4>
                                     <p className="mt-1 text-xs text-slate-500">
-                                      Select an unpaid invoice balance to add it
-                                      as a separate last-month line. This does
-                                      not automatically mark the original
-                                      invoice paid.
+                                      Select a balance to carry forward. For
+                                      this invoice's own revision, only interest
+                                      is added because the principal is already
+                                      included.
                                     </p>
+                                    {invoiceDetail.revisionOfInvoiceId && (
+                                      <label className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                                        Interest through month (own revision)
+                                        <input
+                                          type="month"
+                                          className="rounded border px-2 py-1"
+                                          value={priorInterestMonth}
+                                          disabled={
+                                            loadingPriorOutstanding || !!working
+                                          }
+                                          onChange={(e) => {
+                                            setPriorInterestMonth(
+                                              e.target.value,
+                                            );
+                                            void loadPriorOutstanding(
+                                              invoiceDetail.id,
+                                              e.target.value,
+                                            );
+                                          }}
+                                        />
+                                      </label>
+                                    )}
                                     {loadingPriorOutstanding ? (
                                       <div className="mt-3">
                                         <Spinner dark />
@@ -9392,24 +9476,27 @@ export default function BillingDashboard() {
                                       priorOutstanding.map((item) => {
                                         const opt = priorInterest[
                                           item.invoiceId
-                                        ] ?? {
-                                          enabled: false,
-                                          rate: String(
-                                            item.suggestedInterestRate ?? 0,
-                                          ),
-                                        };
+                                        ] ?? { enabled: false, rate: "" };
                                         const rate = Number(opt.rate);
-                                        const valid =
-                                          opt.rate.trim() !== "" &&
-                                          Number.isFinite(rate) &&
-                                          rate >= 0 &&
-                                          rate <= 100 &&
-                                          /^\d+(?:\.\d{1,2})?$/.test(opt.rate);
+                                        const automatic =
+                                          opt.rate.trim() === "";
+                                        const valid = automatic
+                                          ? item.automaticInterestAllowed
+                                          : Number.isFinite(rate) &&
+                                            rate >= 0 &&
+                                            rate <= 100 &&
+                                            /^\d+(?:\.\d{1,2})?$/.test(
+                                              opt.rate,
+                                            );
                                         const charge =
                                           opt.enabled && valid
-                                            ? Math.round(
-                                                Number(item.balance) * rate,
-                                              ) / 100
+                                            ? automatic
+                                              ? Number(
+                                                  item.suggestedInterestAmount,
+                                                )
+                                              : Math.round(
+                                                  Number(item.balance) * rate,
+                                                ) / 100
                                             : 0;
                                         return (
                                           <div
@@ -9444,15 +9531,45 @@ export default function BillingDashboard() {
                                                 Add interest charge
                                               </label>
                                               <span>
-                                                Days since sent:{" "}
-                                                {item.daysSinceSent} ·
-                                                Suggested:{" "}
-                                                {item.suggestedInterestRate}%
+                                                Through {item.interestMonth} ·
+                                                Suggested interest:{" "}
+                                                {money(
+                                                  item.suggestedInterestAmount,
+                                                )}
                                               </span>
+                                              {item.sameFamily && (
+                                                <span className="text-emerald-700">
+                                                  Principal already included —
+                                                  interest only
+                                                </span>
+                                              )}
+                                              {!item.automaticInterestAllowed && (
+                                                <span className="text-amber-700">
+                                                  Historical payment or interest
+                                                  review required; enter
+                                                  approved rate manually.
+                                                </span>
+                                              )}
+                                              {opt.enabled &&
+                                                automatic &&
+                                                item.automaticInterestAllowed && (
+                                                  <div className="w-full text-rose-700">
+                                                    {item.interestBreakdown.map(
+                                                      (row) => (
+                                                        <div key={row.month}>
+                                                          {row.month}:{" "}
+                                                          {row.rate}% —{" "}
+                                                          {money(row.amount)}
+                                                        </div>
+                                                      ),
+                                                    )}
+                                                  </div>
+                                                )}
                                               {opt.enabled && (
                                                 <>
                                                   <input
-                                                    aria-label="Interest rate percent"
+                                                    aria-label="Interest rate percent override"
+                                                    placeholder="Auto"
                                                     type="number"
                                                     min="0"
                                                     max="100"
@@ -9480,7 +9597,9 @@ export default function BillingDashboard() {
                                               variant="secondary"
                                               disabled={
                                                 !!working ||
-                                                (opt.enabled && !valid)
+                                                (opt.enabled && !valid) ||
+                                                (item.sameFamily &&
+                                                  (!opt.enabled || charge <= 0))
                                               }
                                               onClick={() =>
                                                 void addPriorOutstanding(
@@ -9490,7 +9609,10 @@ export default function BillingDashboard() {
                                             >
                                               <Plus className="h-4 w-4" /> Add{" "}
                                               {money(
-                                                Number(item.balance) + charge,
+                                                (item.sameFamily
+                                                  ? 0
+                                                  : Number(item.balance)) +
+                                                  charge,
                                               )}
                                             </Button>
                                           </div>
@@ -10827,10 +10949,13 @@ export default function BillingDashboard() {
                             </div>
                             {isManager &&
                               paymentSummary &&
-                              Number(paymentSummary.balance) > 0 && (
+                              (Number(paymentSummary.balance) > 0 ||
+                                editingPaymentId) && (
                                 <div className="space-y-2 rounded-lg bg-slate-50 p-3">
                                   <div className="text-xs font-semibold">
-                                    Record a payment
+                                    {editingPaymentId
+                                      ? "Edit payment"
+                                      : "Record a payment"}
                                   </div>
                                   <div className="grid gap-2 sm:grid-cols-3">
                                     <label className="text-xs">
@@ -10839,7 +10964,14 @@ export default function BillingDashboard() {
                                         type="number"
                                         min="0.01"
                                         step="0.01"
-                                        max={paymentSummary.balance}
+                                        max={
+                                          Number(paymentSummary.balance) +
+                                          Number(
+                                            paymentSummary.payments.find(
+                                              (p) => p.id === editingPaymentId,
+                                            )?.amount ?? 0,
+                                          )
+                                        }
                                         value={paymentAmount}
                                         onChange={(e) =>
                                           setPaymentAmount(e.target.value)
@@ -10908,10 +11040,21 @@ export default function BillingDashboard() {
                                   >
                                     {working === "RECORD_PAYMENT" ? (
                                       <Spinner />
+                                    ) : editingPaymentId ? (
+                                      "Save Payment Changes"
                                     ) : (
                                       "Record Payment"
                                     )}
                                   </Button>
+                                  {editingPaymentId && (
+                                    <Button
+                                      variant="secondary"
+                                      onClick={cancelPaymentEdit}
+                                      disabled={working === "RECORD_PAYMENT"}
+                                    >
+                                      Cancel Edit
+                                    </Button>
+                                  )}
                                 </div>
                               )}
                             {!!paymentSummary?.payments.length && (
@@ -10948,17 +11091,30 @@ export default function BillingDashboard() {
                                       )}
                                     </div>
                                     {isManager && !payment.reversedAt && (
-                                      <Button
-                                        variant="secondary"
-                                        onClick={() =>
-                                          reversePayment(payment.id)
-                                        }
-                                        disabled={
-                                          reversingPaymentId === payment.id
-                                        }
-                                      >
-                                        Reverse
-                                      </Button>
+                                      <div className="flex gap-2">
+                                        <Button
+                                          variant="secondary"
+                                          onClick={() => editPayment(payment)}
+                                          disabled={
+                                            !!working || !!reversingPaymentId
+                                          }
+                                        >
+                                          Edit
+                                        </Button>
+                                        <Button
+                                          variant="secondary"
+                                          onClick={() =>
+                                            reversePayment(payment.id)
+                                          }
+                                          disabled={
+                                            !!working || !!reversingPaymentId
+                                          }
+                                        >
+                                          <span className="text-red-600">
+                                            Delete
+                                          </span>
+                                        </Button>
+                                      </div>
                                     )}
                                   </div>
                                 ))}

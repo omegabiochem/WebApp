@@ -4878,7 +4878,7 @@ export class BillingService {
 
       const storedDescription = String(existing.description ?? '');
       if (
-        /^Previous Month Pending:\s*(?:Outstanding Invoice \[|Previous Month Outstanding Balance)/i.test(
+        /^Previous Month Pending:\s*(?:Outstanding Invoice \[|Previous Month Outstanding Balance|Interest on outstanding )/i.test(
           storedDescription,
         )
       ) {
@@ -5904,6 +5904,32 @@ export class BillingService {
             'Original invoice could not be resolved for revision',
           );
         }
+
+        const familyVersions = await tx.billingInvoice.findMany({
+          where: {
+            OR: [{ id: rootInvoiceId }, { revisionOfInvoiceId: rootInvoiceId }],
+          },
+          select: { id: true, invoiceNumber: true },
+        });
+        const carried = await tx.billingManualInvoiceLine.findFirst({
+          where: {
+            OR: familyVersions.flatMap((v) => [
+              {
+                description: {
+                  startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
+                },
+              },
+              {
+                description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
+              },
+            ]),
+            invoice: { status: { not: 'VOID' } },
+          },
+        });
+        if (carried)
+          throw new BadRequestException(
+            'This outstanding balance has already been carried to another invoice. Resolve that carry-forward before creating a revision.',
+          );
 
         const existingRevisions = await tx.billingInvoice.findMany({
           where: {
