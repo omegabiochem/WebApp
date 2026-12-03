@@ -40,6 +40,58 @@ export class BillingPaymentService {
       );
   }
 
+  // Carry-forward is a receivable relocation, not a cash payment. Do not
+  // allow new cash activity against the old invoice while an import exists.
+  private async assertNotCarried(
+    tx: Prisma.TransactionClient,
+    invoiceId: string,
+  ) {
+    const invoice = await tx.billingInvoice.findUnique({
+      where: { id: invoiceId },
+      select: { id: true, revisionOfInvoiceId: true },
+    });
+    if (!invoice) throw new NotFoundException('Invoice not found');
+    const root = invoice.revisionOfInvoiceId ?? invoice.id;
+    const versions = await tx.billingInvoice.findMany({
+      where: { OR: [{ id: root }, { revisionOfInvoiceId: root }] },
+      select: { id: true, invoiceNumber: true },
+    });
+    const carried = await tx.billingManualInvoiceLine.findFirst({
+      where: {
+        OR: versions.flatMap((v) => [
+          {
+            description: {
+              startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
+            },
+          },
+          {
+            description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
+          },
+        ]),
+        invoice: { status: { not: 'VOID' } },
+      },
+    });
+    if (carried)
+      throw new BadRequestException(
+        'This balance is carried forward to another invoice. Remove the draft carry-forward or record payments on the destination invoice.',
+      );
+    const openInterest = await tx.billingManualInvoiceLine.findFirst({
+      where: {
+        description: {
+          startsWith: 'Previous Month Pending: Interest on outstanding ',
+        },
+        invoice: {
+          revisionOfInvoiceId: root,
+          status: { in: ['DRAFT', 'CONFIRMED'] },
+        },
+      },
+    });
+    if (openInterest)
+      throw new BadRequestException(
+        'An open revision contains interest. Remove or complete that revision before changing its source payments.',
+      );
+  }
+
   async getSummary(user: AuthUser, invoiceId: string) {
     this.assertReader(user);
     const invoice = await this.prisma.billingInvoice.findUnique({
@@ -122,6 +174,7 @@ export class BillingPaymentService {
           throw new BadRequestException(
             'Record payments on the latest sent revision',
           );
+        await this.assertNotCarried(tx, invoiceId);
         const existing = await tx.billingInvoicePayment.aggregate({
           where: { invoiceId, reversedAt: null },
           _sum: { amount: true },
@@ -166,6 +219,120 @@ export class BillingPaymentService {
     );
   }
 
+  /** Correct an unapplied payment while retaining its identity and audit history. */
+  async updatePayment(
+    user: AuthUser,
+    invoiceId: string,
+    paymentId: string,
+    input: PaymentInput & { reason: string },
+  ) {
+    this.assertManager(user);
+    if (typeof input?.reason !== 'string' || !input.reason.trim())
+      throw new BadRequestException('Correction reason is required');
+    let amount: Prisma.Decimal;
+    try {
+      amount = new Prisma.Decimal(String(input.amount ?? ''));
+    } catch {
+      throw new BadRequestException('Invalid payment amount');
+    }
+    if (!amount.isFinite() || amount.lte(0) || amount.decimalPlaces() > 2)
+      throw new BadRequestException(
+        'Enter a positive payment amount with no more than 2 decimals',
+      );
+    if (!ALLOWED_METHODS.includes(input.method))
+      throw new BadRequestException('Invalid payment method');
+    const paidAt = new Date(input.paidAt);
+    if (!Number.isFinite(paidAt.getTime()))
+      throw new BadRequestException('Valid payment date is required');
+    return this.prisma.$transaction(
+      async (tx) => {
+        const invoice = await tx.billingInvoice.findUnique({
+          where: { id: invoiceId },
+        });
+        if (!invoice) throw new NotFoundException('Invoice not found');
+        if (!['CONFIRMED', 'SENT'].includes(invoice.status))
+          throw new BadRequestException(
+            'Only confirmed or sent invoices accept payment corrections',
+          );
+        const payment = await tx.billingInvoicePayment.findFirst({
+          where: { id: paymentId, invoiceId },
+        });
+        if (!payment || payment.reversedAt)
+          throw new BadRequestException('Active payment not found');
+        await this.assertNotCarried(tx, invoiceId);
+        const root = invoice.revisionOfInvoiceId ?? invoice.id;
+        const newer = await tx.billingInvoice.findFirst({
+          where: {
+            revisionOfInvoiceId: root,
+            revisionNumber: { gt: invoice.revisionNumber },
+            status: 'SENT',
+          },
+        });
+        if (newer)
+          throw new BadRequestException(
+            'A newer sent revision exists. Resolve the invoice history before correcting this payment.',
+          );
+        const applied = await tx.billingManualInvoiceLine.findFirst({
+          where: {
+            description: { startsWith: `Completed Payment: [${payment.id}]` },
+            invoice: { status: { not: 'VOID' } },
+          },
+        });
+        if (applied)
+          throw new BadRequestException(
+            'Payment is applied to a revision. Remove its draft deduction before editing, or resolve the finalized revision.',
+          );
+        const other = await tx.billingInvoicePayment.aggregate({
+          where: { invoiceId, reversedAt: null, id: { not: paymentId } },
+          _sum: { amount: true },
+        });
+        if (
+          (other._sum.amount ?? new Prisma.Decimal(0))
+            .plus(amount)
+            .gt(invoice.total)
+        )
+          throw new BadRequestException('Payment exceeds outstanding balance');
+        const updated = await tx.billingInvoicePayment.update({
+          where: { id: paymentId },
+          data: {
+            amount,
+            paidAt,
+            method: input.method,
+            reference: input.reference?.trim() || null,
+            notes: input.notes?.trim() || null,
+          },
+        });
+        const snapshot = (p: typeof payment) => ({
+          amount: p.amount.toFixed(2),
+          paidAt: p.paidAt.toISOString(),
+          method: p.method,
+          reference: p.reference,
+          notes: p.notes,
+        });
+        await tx.auditTrail.create({
+          data: {
+            action: 'BILLING_PAYMENT_UPDATED',
+            entity: 'BILLING_INVOICE',
+            entityId: invoiceId,
+            clientCode: invoice.clientCode,
+            userId: user.userId,
+            role: user.role,
+            ipAddress: getRequestContext()?.ip ?? null,
+            details: `Payment ${paymentId} corrected`,
+            changes: {
+              paymentId,
+              reason: input.reason.trim(),
+              before: snapshot(payment),
+              after: snapshot(updated),
+            },
+          },
+        });
+        return { id: updated.id };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+
   async reverse(
     user: AuthUser,
     invoiceId: string,
@@ -183,6 +350,7 @@ export class BillingPaymentService {
         if (!payment) throw new NotFoundException('Payment not found');
         if (payment.reversedAt)
           throw new BadRequestException('Payment already reversed');
+        await this.assertNotCarried(tx, invoiceId);
         const applied = await tx.billingManualInvoiceLine.findFirst({
           where: {
             description: { startsWith: `Completed Payment: [${payment.id}]` },
@@ -325,15 +493,123 @@ export class BillingPaymentService {
     );
   }
 
-  private interestSuggestion(sentAt: Date | null, now = new Date()) {
-    const days = sentAt
-      ? Math.max(0, Math.floor((now.getTime() - sentAt.getTime()) / 86400000))
-      : 0;
-    return { days, rate: days > 60 ? 3 : days > 30 ? 2 : 0 };
+  private monthKey(date: Date) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: process.env.BILLING_TIME_ZONE || 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+    }).formatToParts(date);
+    return `${parts.find((p) => p.type === 'year')!.value}-${parts.find((p) => p.type === 'month')!.value}`;
+  }
+
+  private monthIndex(month: string) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+      throw new BadRequestException('Interest month must be YYYY-MM');
+    const [year, m] = month.split('-').map(Number);
+    return year * 12 + m - 1;
+  }
+
+  private interestSuggestion(
+    due: Date | null,
+    month: string,
+    balance: Prisma.Decimal,
+    lastBilledMonth?: string,
+  ) {
+    const end = this.monthIndex(month);
+    const start = due ? this.monthIndex(this.monthKey(due)) : end;
+    const count = Math.max(0, end - start);
+    if (count > 120)
+      throw new BadRequestException('Interest period exceeds 120 months');
+    let running = balance;
+    const breakdown: Array<{ month: string; rate: number; amount: string }> =
+      [];
+    for (
+      let i = Math.max(
+        1,
+        lastBilledMonth ? this.monthIndex(lastBilledMonth) - start + 1 : 1,
+      );
+      i <= count;
+      i++
+    ) {
+      const rate = i === 1 ? 2 : 3;
+      const amount = running.mul(rate).div(100).toDecimalPlaces(2);
+      running = running.plus(amount);
+      const index = start + i;
+      breakdown.push({
+        month: `${Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, '0')}`,
+        rate,
+        amount: amount.toFixed(2),
+      });
+    }
+    return {
+      breakdown,
+      amount: running.minus(balance),
+      rate: breakdown[breakdown.length - 1]?.rate ?? 0,
+    };
+  }
+
+  // The latest version's total already includes any applied payment deductions.
+  // Subtract only ledger payments that have not yet been represented there.
+  private familyBalance(
+    source: {
+      total: Prisma.Decimal;
+      manualLines: Array<{ description: string }>;
+    },
+    family: Array<{ payments: Array<{ id: string; amount: Prisma.Decimal }> }>,
+  ) {
+    const applied = new Set(
+      source.manualLines.flatMap((line) => {
+        const match = /^Completed Payment: \[([^\]]+)\]/.exec(line.description);
+        return match ? [match[1]] : [];
+      }),
+    );
+    const paid = family
+      .flatMap((v) => v.payments)
+      .filter((p) => !applied.has(p.id))
+      .reduce((sum, p) => sum.plus(p.amount), new Prisma.Decimal(0));
+    return { paid, balance: source.total.minus(paid) };
+  }
+
+  private interestContext(
+    due: Date | null,
+    paymentDates: Date[],
+    descriptions: string[],
+  ) {
+    const own = descriptions.filter((d) =>
+      /^Previous Month Pending: Interest on outstanding /i.test(d),
+    );
+    const lastMonths = own
+      .flatMap((d) =>
+        [...d.matchAll(/(\d{4}-\d{2}) \d+(?:\.\d+)?% \(\$[\d.]+\)/g)].map(
+          (m) => m[1],
+        ),
+      )
+      .sort();
+    const lastBilledMonth = lastMonths[lastMonths.length - 1];
+    const unknown =
+      own.some(
+        (d) =>
+          d.includes('[manual rate]') ||
+          !/\d{4}-\d{2} \d+(?:\.\d+)?% \(\$[\d.]+\)/.test(d),
+      ) || descriptions.some((d) => /\+ (?:accrued )?interest/i.test(d));
+    const cutoff = lastBilledMonth ?? (due ? this.monthKey(due) : null);
+    const automatic =
+      !!due &&
+      !!cutoff &&
+      !unknown &&
+      paymentDates.every(
+        (date) =>
+          this.monthIndex(this.monthKey(date)) <= this.monthIndex(cutoff),
+      );
+    return { automatic, lastBilledMonth };
   }
 
   /** Prior-month invoice balances eligible for optional carry-forward. */
-  async previousOutstanding(user: AuthUser, targetInvoiceId: string) {
+  async previousOutstanding(
+    user: AuthUser,
+    targetInvoiceId: string,
+    requestedMonth?: string,
+  ) {
     this.assertReader(user);
     const target = await this.prisma.billingInvoice.findUnique({
       where: { id: targetInvoiceId },
@@ -343,6 +619,9 @@ export class BillingPaymentService {
         status: true,
         invoiceKind: true,
         periodStart: true,
+        periodEnd: true,
+        revisionOfInvoiceId: true,
+        total: true,
       },
     });
     if (!target) throw new NotFoundException('Invoice not found');
@@ -350,7 +629,15 @@ export class BillingPaymentService {
       where: {
         clientCode: target.clientCode,
         status: { in: ['CONFIRMED', 'SENT'] },
-        periodStart: { lt: target.periodStart },
+        OR: [
+          { periodStart: { lte: target.periodStart } },
+          ...(target.revisionOfInvoiceId
+            ? [
+                { id: target.revisionOfInvoiceId },
+                { revisionOfInvoiceId: target.revisionOfInvoiceId },
+              ]
+            : []),
+        ],
         id: { not: target.id },
       },
       select: {
@@ -358,10 +645,15 @@ export class BillingPaymentService {
         invoiceNumber: true,
         periodStart: true,
         total: true,
-        payments: { where: { reversedAt: null }, select: { amount: true } },
+        payments: {
+          where: { reversedAt: null },
+          select: { id: true, amount: true, paidAt: true },
+        },
         revisionOfInvoiceId: true,
         revisionNumber: true,
         sentAt: true,
+        dueDate: true,
+        manualLines: { select: { description: true } },
       },
       orderBy: { periodStart: 'desc' },
     });
@@ -383,7 +675,14 @@ export class BillingPaymentService {
         return match ? [match[1]] : [];
       }),
     );
+    const targetMonth = this.monthKey(target.periodStart);
+    const interestMonth =
+      target.revisionOfInvoiceId && requestedMonth
+        ? requestedMonth
+        : targetMonth;
+    this.monthIndex(interestMonth);
     return {
+      interestMonth,
       items: sources.flatMap((source) => {
         const root = source.revisionOfInvoiceId ?? source.id;
         if (
@@ -407,12 +706,29 @@ export class BillingPaymentService {
           )
         )
           return [];
-        const paid = source.payments.reduce(
-          (sum, payment) => sum.plus(payment.amount),
-          new Prisma.Decimal(0),
+        const sameFamily = root === (target.revisionOfInvoiceId ?? target.id);
+        const rootSource = sources.find((v) => v.id === root);
+        const due =
+          rootSource?.dueDate ??
+          (rootSource?.sentAt
+            ? new Date(rootSource.sentAt.getTime() + 30 * 86400000)
+            : null);
+        const family = sources.filter(
+          (v) => (v.revisionOfInvoiceId ?? v.id) === root,
         );
-        const balance = source.total.minus(paid);
+        const { automatic, lastBilledMonth } = this.interestContext(
+          due,
+          family.flatMap((v) => v.payments.map((p) => p.paidAt)),
+          source.manualLines.map((l) => l.description),
+        );
+        const { paid, balance } = this.familyBalance(source, family);
         if (balance.lte(0)) return [];
+        const suggestion = this.interestSuggestion(
+          due,
+          sameFamily ? interestMonth : targetMonth,
+          balance,
+          lastBilledMonth,
+        );
         return [
           {
             invoiceId: source.id,
@@ -421,8 +737,13 @@ export class BillingPaymentService {
             total: source.total.toFixed(2),
             paid: paid.toFixed(2),
             balance: balance.toFixed(2),
-            daysSinceSent: this.interestSuggestion(source.sentAt).days,
-            suggestedInterestRate: this.interestSuggestion(source.sentAt).rate,
+            sameFamily,
+            interestMonth: sameFamily ? interestMonth : targetMonth,
+            originalDueDate: due?.toISOString() ?? null,
+            automaticInterestAllowed: automatic,
+            suggestedInterestRate: suggestion.rate,
+            suggestedInterestAmount: suggestion.amount.toFixed(2),
+            interestBreakdown: suggestion.breakdown,
           },
         ];
       }),
@@ -434,7 +755,11 @@ export class BillingPaymentService {
     user: AuthUser,
     targetInvoiceId: string,
     sourceInvoiceId: string,
-    options: { addInterest?: boolean; interestRate?: number } = {},
+    options: {
+      addInterest?: boolean;
+      interestRate?: number;
+      interestMonth?: string;
+    } = {},
   ) {
     this.assertManager(user);
     if (!sourceInvoiceId)
@@ -445,7 +770,10 @@ export class BillingPaymentService {
           tx.billingInvoice.findUnique({ where: { id: targetInvoiceId } }),
           tx.billingInvoice.findUnique({
             where: { id: sourceInvoiceId },
-            include: { payments: { where: { reversedAt: null } } },
+            include: {
+              payments: { where: { reversedAt: null } },
+              manualLines: true,
+            },
           }),
         ]);
         if (!target || !source)
@@ -457,11 +785,11 @@ export class BillingPaymentService {
         if (
           source.clientCode !== target.clientCode ||
           !['SENT', 'CONFIRMED'].includes(source.status) ||
-          source.periodStart >= target.periodStart ||
+          source.periodStart > target.periodStart ||
           source.id === target.id
         )
           throw new BadRequestException(
-            'Select a finalized older invoice for the same client',
+            'Select a finalized invoice for the same client in this or an earlier billing month',
           );
         const root = source.revisionOfInvoiceId ?? source.id;
         const versions = await tx.billingInvoice.findMany({
@@ -500,16 +828,94 @@ export class BillingPaymentService {
           throw new BadRequestException(
             'This invoice balance has already been carried forward',
           );
-        const paid = source.payments.reduce(
-          (sum, payment) => sum.plus(payment.amount),
-          new Prisma.Decimal(0),
-        );
-        const balance = source.total.minus(paid);
+        const sameFamily = root === (target.revisionOfInvoiceId ?? target.id);
+        if (
+          !sameFamily &&
+          versions.some(
+            (v) =>
+              v.id !== source.id && ['DRAFT', 'CONFIRMED'].includes(v.status),
+          )
+        )
+          throw new BadRequestException(
+            'Complete or void the open revision before carrying this balance to another invoice',
+          );
+        const original = await tx.billingInvoice.findUnique({
+          where: { id: root },
+        });
+        const due =
+          original?.dueDate ??
+          (original?.sentAt
+            ? new Date(original.sentAt.getTime() + 30 * 86400000)
+            : null);
+        const month =
+          sameFamily && options.interestMonth
+            ? options.interestMonth
+            : this.monthKey(target.periodStart);
+        const family = await tx.billingInvoice.findMany({
+          where: {
+            OR: [{ id: root }, { revisionOfInvoiceId: root }],
+            status: { in: ['SENT', 'CONFIRMED'] },
+          },
+          include: {
+            payments: { where: { reversedAt: null } },
+            manualLines: true,
+          },
+        });
+        const { balance } = this.familyBalance(source, family);
         if (balance.lte(0))
           throw new BadRequestException(
             'The source invoice has no outstanding balance',
           );
-        const suggested = this.interestSuggestion(source.sentAt);
+        const { automatic, lastBilledMonth } = this.interestContext(
+          due,
+          family.flatMap((v) => v.payments.map((p) => p.paidAt)),
+          source.manualLines.map((l) => l.description),
+        );
+        const suggested = this.interestSuggestion(
+          due,
+          month,
+          balance,
+          lastBilledMonth,
+        );
+        if (
+          options.addInterest &&
+          lastBilledMonth &&
+          this.monthIndex(month) <= this.monthIndex(lastBilledMonth)
+        )
+          throw new BadRequestException(
+            'Interest has already been billed through this month',
+          );
+        if (sameFamily && !target.total.eq(balance))
+          throw new BadRequestException(
+            'Apply all completed payments and reconcile the revision balance before adding interest',
+          );
+        if (sameFamily && !options.addInterest)
+          throw new BadRequestException(
+            'Principal is already included in this revision; no additional balance is required',
+          );
+        if (
+          options.addInterest &&
+          options.interestRate === undefined &&
+          !automatic
+        )
+          throw new BadRequestException(
+            'Historical payments or previously billed interest require manual review. Enter an approved interest rate.',
+          );
+        if (
+          sameFamily &&
+          (await tx.billingManualInvoiceLine.findFirst({
+            where: {
+              invoiceId: target.id,
+              description: {
+                startsWith: 'Previous Month Pending: Interest on outstanding ',
+              },
+            },
+          })) &&
+          !lastBilledMonth
+        )
+          throw new BadRequestException(
+            'Interest already exists in this draft. Remove it before adding another charge.',
+          );
         if (
           options.addInterest !== undefined &&
           typeof options.addInterest !== 'boolean'
@@ -528,17 +934,38 @@ export class BillingPaymentService {
           throw new BadRequestException(
             'Interest rate must be between 0 and 100, with at most two decimals',
           );
-        if (rate > 0 && !source.sentAt)
+        if (
+          rate > 0 &&
+          (!source.sentAt ||
+            !due ||
+            this.monthIndex(month) <= this.monthIndex(this.monthKey(due)))
+        )
           throw new BadRequestException(
-            'Interest requires a previously sent invoice',
+            'Interest requires a previously sent invoice and a month after its original due month',
           );
-        const interest = balance.mul(rate).div(100).toDecimalPlaces(2);
-        const combined = balance.plus(interest);
-        const description =
-          `Previous Month Pending: Outstanding Invoice [${source.id}] ${source.invoiceNumber ?? source.id} - unpaid balance` +
-          (rate > 0
-            ? `; principal $${balance.toFixed(2)} + interest ${rate}% ($${interest.toFixed(2)})`
-            : '');
+        const interest = !options.addInterest
+          ? new Prisma.Decimal(0)
+          : options.interestRate === undefined
+            ? suggested.amount
+            : balance.mul(rate).div(100).toDecimalPlaces(2);
+        const combined = sameFamily ? interest : balance.plus(interest);
+        if (combined.lte(0))
+          throw new BadRequestException('No additional amount is due');
+        const breakdown =
+          options.addInterest && options.interestRate === undefined
+            ? suggested.breakdown
+            : [];
+        const detail = breakdown.length
+          ? breakdown
+              .map((row) => `${row.month} ${row.rate}% ($${row.amount})`)
+              .join('; ')
+          : `${month} ${rate}% ($${interest.toFixed(2)}) [manual rate]`;
+        const description = sameFamily
+          ? `Previous Month Pending: Interest on outstanding ${source.invoiceNumber ?? source.id}; ${detail}`
+          : `Previous Month Pending: Outstanding Invoice [${source.id}] ${source.invoiceNumber ?? source.id} - unpaid balance` +
+            (interest.gt(0)
+              ? `; principal $${balance.toFixed(2)} + accrued interest ${detail}`
+              : '');
         const line = await tx.billingManualInvoiceLine.create({
           data: {
             invoiceId: target.id,
@@ -577,7 +1004,9 @@ export class BillingPaymentService {
               principal: balance.toFixed(2),
               interestRate: rate,
               interestAmount: interest.toFixed(2),
-              daysSinceSent: suggested.days,
+              interestMonth: month,
+              interestBreakdown: breakdown,
+              sameFamily,
             },
           },
         });
