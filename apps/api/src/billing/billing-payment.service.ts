@@ -664,7 +664,11 @@ export class BillingPaymentService {
         },
         invoice: { status: { not: 'VOID' } },
       },
-      select: { description: true },
+      select: {
+        description: true,
+        invoiceId: true,
+        invoice: { select: { invoiceNumber: true, status: true } },
+      },
     });
     const importedIds = new Set(
       imported.flatMap((row) => {
@@ -681,73 +685,153 @@ export class BillingPaymentService {
         ? requestedMonth
         : targetMonth;
     this.monthIndex(interestMonth);
-    return {
-      interestMonth,
-      items: sources.flatMap((source) => {
-        const root = source.revisionOfInvoiceId ?? source.id;
-        if (
-          sources.some(
-            (other) =>
-              (other.revisionOfInvoiceId ?? other.id) === root &&
-              other.revisionNumber > source.revisionNumber,
-          )
+    const items = sources.flatMap((source) => {
+      const root = source.revisionOfInvoiceId ?? source.id;
+      if (
+        sources.some(
+          (other) =>
+            (other.revisionOfInvoiceId ?? other.id) === root &&
+            other.revisionNumber > source.revisionNumber,
         )
-          return [];
-        if (
-          sources.some(
-            (other) =>
-              (other.revisionOfInvoiceId ?? other.id) === root &&
-              (importedIds.has(other.id) ||
-                imported.some(
-                  (row) =>
-                    row.description ===
-                    `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${other.invoiceNumber ?? other.id}`,
-                )),
-          )
+      )
+        return [];
+      if (
+        sources.some(
+          (other) =>
+            (other.revisionOfInvoiceId ?? other.id) === root &&
+            (importedIds.has(other.id) ||
+              imported.some(
+                (row) =>
+                  row.description ===
+                  `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${other.invoiceNumber ?? other.id}`,
+              )),
         )
-          return [];
-        const sameFamily = root === (target.revisionOfInvoiceId ?? target.id);
-        const rootSource = sources.find((v) => v.id === root);
-        const due =
-          rootSource?.dueDate ??
-          (rootSource?.sentAt
-            ? new Date(rootSource.sentAt.getTime() + 30 * 86400000)
-            : null);
-        const family = sources.filter(
-          (v) => (v.revisionOfInvoiceId ?? v.id) === root,
-        );
-        const { automatic, lastBilledMonth } = this.interestContext(
-          due,
-          family.flatMap((v) => v.payments.map((p) => p.paidAt)),
-          source.manualLines.map((l) => l.description),
-        );
-        const { paid, balance } = this.familyBalance(source, family);
-        if (balance.lte(0)) return [];
-        const suggestion = this.interestSuggestion(
-          due,
-          sameFamily ? interestMonth : targetMonth,
-          balance,
-          lastBilledMonth,
-        );
-        return [
-          {
-            invoiceId: source.id,
-            invoiceNumber: source.invoiceNumber ?? source.id,
-            periodStart: source.periodStart,
-            total: source.total.toFixed(2),
-            paid: paid.toFixed(2),
-            balance: balance.toFixed(2),
-            sameFamily,
-            interestMonth: sameFamily ? interestMonth : targetMonth,
-            originalDueDate: due?.toISOString() ?? null,
-            automaticInterestAllowed: automatic,
-            suggestedInterestRate: suggestion.rate,
-            suggestedInterestAmount: suggestion.amount.toFixed(2),
-            interestBreakdown: suggestion.breakdown,
+      )
+        return [];
+      const sameFamily = root === (target.revisionOfInvoiceId ?? target.id);
+      const rootSource = sources.find((v) => v.id === root);
+      const due =
+        rootSource?.dueDate ??
+        (rootSource?.sentAt
+          ? new Date(rootSource.sentAt.getTime() + 30 * 86400000)
+          : null);
+      const family = sources.filter(
+        (v) => (v.revisionOfInvoiceId ?? v.id) === root,
+      );
+      const { automatic, lastBilledMonth } = this.interestContext(
+        due,
+        family.flatMap((v) => v.payments.map((p) => p.paidAt)),
+        source.manualLines.map((l) => l.description),
+      );
+      const { paid, balance } = this.familyBalance(source, family);
+      if (balance.lte(0)) return [];
+      const suggestion = this.interestSuggestion(
+        due,
+        sameFamily ? interestMonth : targetMonth,
+        balance,
+        lastBilledMonth,
+      );
+      return [
+        {
+          invoiceId: source.id,
+          invoiceNumber: source.invoiceNumber ?? source.id,
+          periodStart: source.periodStart,
+          total: source.total.toFixed(2),
+          paid: paid.toFixed(2),
+          balance: balance.toFixed(2),
+          sameFamily,
+          interestMonth: sameFamily ? interestMonth : targetMonth,
+          originalDueDate: due?.toISOString() ?? null,
+          automaticInterestAllowed: automatic,
+          suggestedInterestRate: suggestion.rate,
+          suggestedInterestAmount: suggestion.amount.toFixed(2),
+          interestBreakdown: suggestion.breakdown,
+        },
+      ];
+    });
+
+    // Read-only diagnostics for the current revision's own invoice family.
+    // Do not relax carry-forward protections or change financial data.
+    let revisionEligibility: Record<string, unknown> | null = null;
+    if (target.revisionOfInvoiceId) {
+      const rootId = target.revisionOfInvoiceId;
+      const versions = await this.prisma.billingInvoice.findMany({
+        where: {
+          clientCode: target.clientCode,
+          OR: [{ id: rootId }, { revisionOfInvoiceId: rootId }],
+        },
+        select: {
+          id: true,
+          invoiceNumber: true,
+          status: true,
+          revisionNumber: true,
+          total: true,
+          dueDate: true,
+          sentAt: true,
+          payments: {
+            where: { reversedAt: null },
+            select: { id: true, amount: true, paidAt: true },
           },
-        ];
-      }),
-    };
+          manualLines: { select: { description: true } },
+        },
+        orderBy: { revisionNumber: 'desc' },
+      });
+      const family = sources.filter(
+        (v) => (v.revisionOfInvoiceId ?? v.id) === rootId,
+      );
+      const candidate = [...family].sort(
+        (a, b) => b.revisionNumber - a.revisionNumber,
+      )[0];
+      const matches = imported.filter((row) =>
+        family.some(
+          (v) =>
+            row.description.startsWith(
+              `Previous Month Pending: Outstanding Invoice [${v.id}]`,
+            ) ||
+            row.description ===
+              `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
+        ),
+      );
+      const calculated = candidate
+        ? this.familyBalance(candidate, family)
+        : null;
+      const own = items.find((row) => row.sameFamily);
+      const reason = own
+        ? 'ELIGIBLE'
+        : !candidate
+          ? 'NO_CONFIRMED_OR_SENT_SOURCE'
+          : matches.length
+            ? 'ALREADY_CARRIED_FORWARD'
+            : calculated && calculated.balance.lte(0)
+              ? 'NO_POSITIVE_OUTSTANDING_BALANCE'
+              : 'SOURCE_EXCLUDED';
+      revisionEligibility = {
+        reason,
+        targetTotal: target.total.toFixed(2),
+        requestedInterestMonth: interestMonth,
+        sourceInvoiceNumber: candidate?.invoiceNumber ?? null,
+        calculatedPaid: calculated?.paid.toFixed(2) ?? null,
+        calculatedBalance: calculated?.balance.toFixed(2) ?? null,
+        versions: versions.map((v) => ({
+          invoiceNumber: v.invoiceNumber,
+          status: v.status,
+          revisionNumber: v.revisionNumber,
+          total: v.total.toFixed(2),
+          dueDate: v.dueDate?.toISOString() ?? null,
+          sentAt: v.sentAt?.toISOString() ?? null,
+          activePayments: v.payments.map((p) => ({
+            amount: p.amount.toFixed(2),
+            paidAt: p.paidAt.toISOString(),
+          })),
+        })),
+        existingCarryForwards: matches.map((row) => ({
+          destinationInvoiceNumber: row.invoice.invoiceNumber,
+          destinationStatus: row.invoice.status,
+        })),
+        automaticInterestAllowed: own?.automaticInterestAllowed ?? null,
+      };
+    }
+    return { interestMonth, items, revisionEligibility };
   }
 
   /** Adds an explicit prior invoice balance as a manual last-month charge. */
