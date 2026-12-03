@@ -517,7 +517,7 @@ export class BillingPaymentService {
   ) {
     const end = this.monthIndex(month);
     const start = due ? this.monthIndex(this.monthKey(due)) : end;
-    const count = Math.max(0, end - start);
+    const count = due ? end - start : -1;
     if (count > 120)
       throw new BadRequestException('Interest period exceeds 120 months');
     let running = balance;
@@ -525,13 +525,13 @@ export class BillingPaymentService {
       [];
     for (
       let i = Math.max(
-        1,
-        lastBilledMonth ? this.monthIndex(lastBilledMonth) - start + 1 : 1,
+        0,
+        lastBilledMonth ? this.monthIndex(lastBilledMonth) - start + 1 : 0,
       );
       i <= count;
       i++
     ) {
-      const rate = i === 1 ? 2 : 3;
+      const rate = i === 0 ? 2 : 3;
       const amount = running.mul(rate).div(100).toDecimalPlaces(2);
       running = running.plus(amount);
       const index = start + i;
@@ -1301,10 +1301,10 @@ export class BillingPaymentService {
           rate > 0 &&
           (!source.sentAt ||
             !due ||
-            this.monthIndex(month) <= this.monthIndex(this.monthKey(due)))
+            this.monthIndex(month) < this.monthIndex(this.monthKey(due)))
         )
           throw new BadRequestException(
-            'Interest requires a previously sent invoice and a month after its original due month',
+            'Interest requires a previously sent invoice and a month on or after its original due month',
           );
         const interest = !options.addInterest
           ? new Prisma.Decimal(0)
