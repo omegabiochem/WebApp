@@ -736,6 +736,7 @@ export class BillingPaymentService {
     tx: Prisma.TransactionClient,
     id: string,
     month?: string,
+    dueDateOverride?: string,
   ) {
     const target = await tx.billingInvoice.findUnique({
       where: { id },
@@ -769,19 +770,65 @@ export class BillingPaymentService {
       source.revisionNumber >= target.revisionNumber
     )
       throw new BadRequestException('A valid earlier sent invoice is required');
-    const due =
+    const originalDue =
       original.dueDate ??
       (original.sentAt
         ? new Date(original.sentAt.getTime() + 30 * 86400000)
         : null);
-    if (!due)
+    if (!originalDue)
       throw new BadRequestException('Original invoice due date is missing');
+    let due = originalDue;
+    const dateKey = (date: Date) => {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: process.env.BILLING_TIME_ZONE || 'America/New_York',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(date);
+      return ['year', 'month', 'day']
+        .map((type) => parts.find((p) => p.type === type)!.value)
+        .join('-');
+    };
+    if (dueDateOverride !== undefined) {
+      if (
+        typeof dueDateOverride !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(dueDateOverride)
+      )
+        throw new BadRequestException('Override due date must be YYYY-MM-DD');
+      const parsed = new Date(`${dueDateOverride}T12:00:00.000Z`);
+      if (
+        !Number.isFinite(parsed.getTime()) ||
+        parsed.toISOString().slice(0, 10) !== dueDateOverride
+      )
+        throw new BadRequestException('Invalid override due date');
+      // Find an instant on the requested calendar date in the billing timezone.
+      if (dateKey(parsed) !== dueDateOverride) {
+        parsed.setUTCHours(
+          parsed.getUTCHours() + (dateKey(parsed) < dueDateOverride ? 12 : -12),
+        );
+      }
+      if (
+        dateKey(parsed) !== dueDateOverride ||
+        dueDateOverride > dateKey(new Date())
+      )
+        throw new BadRequestException(
+          'Override due date must be today or earlier',
+        );
+      due = parsed;
+    }
     const through = month || this.monthKey(new Date());
     if (this.monthIndex(through) > this.monthIndex(this.monthKey(new Date())))
       throw new BadRequestException(
         'Interest cannot be calculated for a future month',
       );
-    const { balance } = this.familyBalance(source, family);
+    const issuedBalance = this.familyBalance(source, family).balance;
+    // The draft already reflects removed charges and applied payment deductions.
+    // Subtract only payments not represented in the draft, and require their
+    // explicit application before interest can be saved.
+    const { balance, paid: unappliedPayments } = this.familyBalance(
+      target,
+      family,
+    );
     const sourceInterest = source.manualLines.filter((l) =>
       l.description.startsWith(
         'Previous Month Pending: Interest on outstanding ',
@@ -799,11 +846,17 @@ export class BillingPaymentService {
         .join('\n');
     const hasDraftInterest =
       signature(sourceInterest) !== signature(targetInterest);
-    const { automatic, lastBilledMonth } = this.interestContext(
+    const history = this.interestContext(
       due,
       family.flatMap((v) => v.payments.map((p) => p.paidAt)),
       source.manualLines.map((l) => l.description),
     );
+    const { lastBilledMonth } = history;
+    // Changes to the charge base require explicit review of historical interest.
+    const automatic =
+      history.automatic &&
+      balance.eq(issuedBalance) &&
+      dueDateOverride === undefined;
     const suggestion = this.interestSuggestion(
       due,
       through,
@@ -838,17 +891,26 @@ export class BillingPaymentService {
         ? 'A carry-forward line exists on another invoice. Review the destination below before applying interest.'
         : hasDraftInterest
           ? 'Interest lines differ from the sent invoice. Remove newly added draft interest before recalculating.'
-          : !target.total.eq(balance)
-            ? 'Apply all completed payments and reconcile the draft total before adding interest.'
-            : balance.lte(0)
-              ? 'No outstanding balance remains.'
-              : null;
+          : unappliedPayments.gt(0)
+            ? 'Apply all completed payments to this draft before adding interest.'
+            : (
+                  dueDateOverride === undefined
+                    ? due.getTime() > Date.now()
+                    : dueDateOverride > dateKey(new Date())
+                )
+              ? 'The original due date has not been reached. Interest shown is a projection only.'
+              : balance.lte(0)
+                ? 'No outstanding balance remains.'
+                : null;
     return {
       target,
       source,
       due,
+      originalDue,
+      dueDateOverride,
       through,
       balance,
+      issuedBalance,
       automatic,
       lastBilledMonth,
       suggestion,
@@ -859,17 +921,25 @@ export class BillingPaymentService {
     };
   }
 
-  async previewRevisionInterest(user: AuthUser, id: string, month?: string) {
+  async previewRevisionInterest(
+    user: AuthUser,
+    id: string,
+    month?: string,
+    dueDateOverride?: string,
+  ) {
     this.assertReader(user);
+    if (dueDateOverride !== undefined) this.assertManager(user);
     const c = await this.prisma.$transaction((tx) =>
-      this.revisionInterestContext(tx, id, month),
+      this.revisionInterestContext(tx, id, month, dueDateOverride),
     );
     return {
       invoiceId: id,
       sourceInvoiceNumber: c.source.invoiceNumber ?? c.source.id,
-      dueDate: c.due.toISOString(),
+      dueDate: c.originalDue.toISOString(),
+      effectiveDueDate: c.dueDateOverride ?? null,
       month: c.through,
       balance: c.balance.toFixed(2),
+      issuedBalance: c.issuedBalance.toFixed(2),
       rows: c.suggestion.breakdown,
       automatic: c.automatic,
       blocker: c.blocker,
@@ -889,6 +959,7 @@ export class BillingPaymentService {
       reason?: string;
       expectedBalance: string;
       interestBase?: string;
+      dueDateOverride?: string;
     },
   ) {
     this.assertManager(user);
@@ -905,7 +976,12 @@ export class BillingPaymentService {
               Array.isArray(input.overrides)))
         )
           throw new BadRequestException('Invalid interest request');
-        const c = await this.revisionInterestContext(tx, id, input.month);
+        const c = await this.revisionInterestContext(
+          tx,
+          id,
+          input.month,
+          input.dueDateOverride,
+        );
         if (c.blocker) throw new BadRequestException(c.blocker);
         if (input.expectedBalance !== c.balance.toFixed(2))
           throw new BadRequestException(
@@ -991,7 +1067,7 @@ export class BillingPaymentService {
         const line = await tx.billingManualInvoiceLine.create({
           data: {
             invoiceId: id,
-            description: `Previous Month Pending: Interest on outstanding ${c.source.invoiceNumber ?? c.source.id}; ${rows.map((r) => `${r.month} ${r.rate}% ($${r.amount})${r.overridden ? ' [manual rate]' : ''}`).join('; ')}${baseOverridden ? `; calculation base $${interestBase.toFixed(2)} [manual rate]` : ''}`,
+            description: `Previous Month Pending: Interest on outstanding ${c.source.invoiceNumber ?? c.source.id}; ${rows.map((r) => `${r.month} ${r.rate}% ($${r.amount})${r.overridden ? ' [manual rate]' : ''}`).join('; ')}${baseOverridden ? `; calculation base $${interestBase.toFixed(2)} [manual rate]` : ''}${c.dueDateOverride ? `; effective due date ${c.dueDateOverride} [manual rate]` : ''}`,
             quantity: 1,
             unitPrice: amount,
             amount,
@@ -1021,8 +1097,12 @@ export class BillingPaymentService {
               sourceInvoiceId: c.source.id,
               manualLineId: line.id,
               balance: c.balance.toFixed(2),
+              issuedBalance: c.issuedBalance.toFixed(2),
               interestBase: interestBase.toFixed(2),
               baseOverridden,
+              originalDueDate: c.originalDue.toISOString(),
+              effectiveDueDate: c.dueDateOverride ?? null,
+              dueDateOverridden: c.dueDateOverride !== undefined,
               rows,
               reason: input.reason?.trim() ?? null,
               automatic: c.automatic && !baseOverridden,

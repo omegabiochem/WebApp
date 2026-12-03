@@ -1926,8 +1926,10 @@ export default function BillingDashboard() {
       invoiceId: string;
       sourceInvoiceNumber: string;
       dueDate: string;
+      effectiveDueDate?: string | null;
       month: string;
       balance: string;
+      issuedBalance?: string;
       rows: Array<{ month: string; rate: number; amount: string }>;
       automatic: boolean;
       blocker: string | null;
@@ -1957,6 +1959,8 @@ export default function BillingDashboard() {
   const [revisionInterestBase, setRevisionInterestBase] = useState<
     string | null
   >(null);
+  const [revisionInterestDueOverride, setRevisionInterestDueOverride] =
+    useState<string | null>(null);
   const [revisionInterestReason, setRevisionInterestReason] = useState("");
   const [revisionInterestError, setRevisionInterestError] = useState("");
 
@@ -3329,7 +3333,11 @@ export default function BillingDashboard() {
     }
   }
 
-  async function loadRevisionInterest(id: string, month: string) {
+  async function loadRevisionInterest(
+    id: string,
+    month: string,
+    dueOverride = revisionInterestDueOverride,
+  ) {
     setWorking("PREVIEW_REVISION_INTEREST");
     setRevisionInterestPreview(null);
     setRevisionInterestError("");
@@ -3338,7 +3346,7 @@ export default function BillingDashboard() {
     setRevisionInterestReason("");
     try {
       const result = await api<NonNullable<typeof revisionInterestPreview>>(
-        `/billing/invoices/${id}/revision-interest?month=${encodeURIComponent(month)}`,
+        `/billing/invoices/${id}/revision-interest?month=${encodeURIComponent(month)}${dueOverride !== null ? `&dueDateOverride=${encodeURIComponent(dueOverride)}` : ""}`,
       );
       setRevisionInterestPreview(result);
       setRevisionInterestSelected(result.rows.map((r) => r.month));
@@ -3355,6 +3363,8 @@ export default function BillingDashboard() {
       !revisionInterestPreview ||
       revisionInterestPreview.invoiceId !== invoiceDetail.id ||
       revisionInterestPreview.month !== revisionInterestMonth ||
+      (revisionInterestPreview.effectiveDueDate ?? null) !==
+        revisionInterestDueOverride ||
       !!revisionInterestPreview.blocker ||
       !isManager
     )
@@ -3374,6 +3384,9 @@ export default function BillingDashboard() {
           ),
           reason: revisionInterestReason,
           expectedBalance: revisionInterestPreview.balance,
+          ...(revisionInterestDueOverride !== null
+            ? { dueDateOverride: revisionInterestDueOverride }
+            : {}),
           ...(revisionInterestBase !== null
             ? { interestBase: revisionInterestBase }
             : {}),
@@ -3478,6 +3491,7 @@ export default function BillingDashboard() {
     setRevisionInterestPreview(null);
     setRevisionInterestError("");
     setRevisionInterestMonth(todayDateInput().slice(0, 7));
+    setRevisionInterestDueOverride(null);
     setSelectedInvoiceId(id);
     setPaymentSummary(null);
     setDetailLoading(true);
@@ -10739,7 +10753,12 @@ export default function BillingDashboard() {
                                   <button
                                     type="button"
                                     disabled={
-                                      !!working || !revisionInterestMonth
+                                      !!working ||
+                                      !revisionInterestMonth ||
+                                      (revisionInterestDueOverride !== null &&
+                                        (!revisionInterestDueOverride ||
+                                          revisionInterestDueOverride >
+                                            todayDateInput()))
                                     }
                                     className="rounded-lg bg-rose-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
                                     onClick={() =>
@@ -10751,6 +10770,57 @@ export default function BillingDashboard() {
                                   >
                                     + Add Interest Charges
                                   </button>
+                                </div>
+                                <div className="space-y-2 text-sm">
+                                  <label className="flex items-center gap-2 font-medium text-rose-800">
+                                    <input
+                                      type="checkbox"
+                                      checked={
+                                        revisionInterestDueOverride !== null
+                                      }
+                                      disabled={!!working}
+                                      onChange={(e) => {
+                                        const next = e.target.checked
+                                          ? todayDateInput()
+                                          : null;
+                                        setRevisionInterestDueOverride(next);
+                                        void loadRevisionInterest(
+                                          invoiceDetail.id,
+                                          revisionInterestMonth,
+                                          next,
+                                        );
+                                      }}
+                                    />
+                                    Override Due Date
+                                  </label>
+                                  {revisionInterestDueOverride !== null && (
+                                    <label className="block text-xs">
+                                      Effective due date for interest
+                                      calculation
+                                      <input
+                                        type="date"
+                                        className="ml-2 rounded border px-2 py-1"
+                                        max={todayDateInput()}
+                                        disabled={!!working}
+                                        value={revisionInterestDueOverride}
+                                        onChange={(e) => {
+                                          const next = e.target.value;
+                                          setRevisionInterestDueOverride(next);
+                                          setRevisionInterestPreview(null);
+                                          if (next && next <= todayDateInput())
+                                            void loadRevisionInterest(
+                                              invoiceDetail.id,
+                                              revisionInterestMonth,
+                                              next,
+                                            );
+                                        }}
+                                      />
+                                      <span className="block text-amber-800">
+                                        Original due date is unchanged. Approval
+                                        reason required.
+                                      </span>
+                                    </label>
+                                  )}
                                 </div>
                                 {revisionInterestError && (
                                   <p className="text-sm text-rose-800">
@@ -10806,8 +10876,14 @@ export default function BillingDashboard() {
                                             timeZone: "America/New_York",
                                           })}
                                         </div>
+                                        {preview.effectiveDueDate && (
+                                          <div className="text-amber-800">
+                                            Effective due date:{" "}
+                                            {preview.effectiveDueDate}
+                                          </div>
+                                        )}
                                         <div>
-                                          Outstanding balance:{" "}
+                                          Revised outstanding balance:{" "}
                                           <b>{money(preview.balance)}</b>
                                           <button
                                             type="button"
@@ -10822,6 +10898,17 @@ export default function BillingDashboard() {
                                             Edit calculation balance
                                           </button>
                                         </div>
+                                        {preview.issuedBalance != null &&
+                                          Number(preview.issuedBalance) !==
+                                            Number(preview.balance) && (
+                                            <p className="text-xs text-slate-600">
+                                              Previously issued outstanding:{" "}
+                                              {money(preview.issuedBalance)}.
+                                              Interest uses the revised balance;
+                                              review the historical basis and
+                                              enter an approval reason.
+                                            </p>
+                                          )}
                                         {revisionInterestBase !== null && (
                                           <div className="rounded border border-rose-200 p-2 space-y-1">
                                             <label className="block text-xs font-medium">
@@ -11029,9 +11116,10 @@ export default function BillingDashboard() {
                                         ))}
                                         <label className="block text-xs">
                                           Approval reason (required for balance
-                                          overrides, amount overrides, skipped
-                                          months or historical review; skipped
-                                          earlier months are treated as waived)
+                                          overrides, due date overrides, amount
+                                          overrides, skipped months or
+                                          historical review; skipped earlier
+                                          months are treated as waived)
                                           <input
                                             className="block w-full rounded border px-2 py-1"
                                             value={revisionInterestReason}
@@ -11066,6 +11154,9 @@ export default function BillingDashboard() {
                                                 (!Number.isFinite(r.cents) ||
                                                   r.cents <= 0),
                                             ) ||
+                                            (preview.effectiveDueDate ??
+                                              null) !==
+                                              revisionInterestDueOverride ||
                                             ((!preview.automatic ||
                                               baseChanged ||
                                               rows.some(

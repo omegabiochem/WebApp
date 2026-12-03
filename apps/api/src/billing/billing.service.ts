@@ -5620,28 +5620,88 @@ export class BillingService {
           if (!source)
             throw new BadRequestException('Original sent invoice is missing');
           const represented = new Set(
-            source.manualLines.flatMap((line) => {
+            invoice.manualLines.flatMap((line) => {
               const match = /^Completed Payment: \[([^\]]+)\]/.exec(
                 line.description,
               );
               return match ? [match[1]] : [];
             }),
           );
-          const paid = family
+          const unapplied = family
             .flatMap((v) => v.payments)
             .filter((payment) => !represented.has(payment.id))
             .reduce(
               (sum, payment) => sum.plus(payment.amount),
               new Prisma.Decimal(0),
             );
+          if (unapplied.gt(0))
+            throw new BadRequestException(
+              'Apply all completed payments before confirming this revision.',
+            );
           const newInterestTotal = newInterest.reduce(
             (sum, line) => sum.plus(line.amount),
             new Prisma.Decimal(0),
           );
-          if (!total.minus(newInterestTotal).eq(source.total.minus(paid)))
-            throw new BadRequestException(
-              'The outstanding balance changed. Remove and recalculate the draft interest before confirming.',
-            );
+          const currentBase = total.minus(newInterestTotal);
+          const audits = await tx.auditTrail.findMany({
+            where: {
+              entity: 'BILLING_INVOICE',
+              entityId: invoice.id,
+              action: 'REVISION_INTEREST_ADDED',
+            },
+            select: { changes: true },
+            orderBy: { createdAt: 'desc' },
+          });
+          for (const line of newInterest) {
+            const record = audits
+              .map((a) => a.changes)
+              .find(
+                (value) =>
+                  value &&
+                  typeof value === 'object' &&
+                  !Array.isArray(value) &&
+                  value.manualLineId === line.id,
+              );
+            if (
+              record &&
+              typeof record === 'object' &&
+              !Array.isArray(record) &&
+              record.dueDateOverridden === true
+            ) {
+              const rootInvoice = family.find(
+                (v) => v.id === invoice.revisionOfInvoiceId,
+              );
+              const originalDue =
+                rootInvoice?.dueDate ??
+                (rootInvoice?.sentAt
+                  ? new Date(rootInvoice.sentAt.getTime() + 30 * 86400000)
+                  : null);
+              if (
+                !originalDue ||
+                record.originalDueDate !== originalDue.toISOString() ||
+                typeof record.effectiveDueDate !== 'string' ||
+                !/^\d{4}-\d{2}-\d{2}$/.test(record.effectiveDueDate) ||
+                typeof record.reason !== 'string' ||
+                !record.reason.trim()
+              ) {
+                throw new BadRequestException(
+                  'Due date override approval is missing or the original due date changed. Remove and recalculate interest.',
+                );
+              }
+            }
+            const savedBase =
+              record && typeof record === 'object' && !Array.isArray(record)
+                ? record.balance
+                : null;
+            if (
+              typeof savedBase !== 'string' ||
+              !currentBase.eq(new Prisma.Decimal(savedBase))
+            ) {
+              throw new BadRequestException(
+                'The revised outstanding balance changed or its interest basis is missing. Remove and recalculate draft interest before confirming.',
+              );
+            }
+          }
         }
       }
 

@@ -677,8 +677,14 @@ export class BillingController {
     @Req() req: Request,
     @Param('id') id: string,
     @Query('month') month?: string,
+    @Query('dueDateOverride') dueDateOverride?: string,
   ) {
-    return this.payments.previewRevisionInterest((req as any).user, id, month);
+    return this.payments.previewRevisionInterest(
+      (req as any).user,
+      id,
+      month,
+      dueDateOverride,
+    );
   }
 
   @Post('invoices/:id/revision-interest')
