@@ -6038,7 +6038,9 @@ export class BillingService {
           },
           select: { id: true, invoiceNumber: true },
         });
-        const carried = await activeCarryForwardRows(tx, familyVersions);
+        const carried = await activeCarryForwardRows(tx, familyVersions, {
+          allowDraftPreparation: true,
+        });
         if (carried.length)
           throw new BadRequestException(
             'This outstanding balance has already been carried to another invoice. Resolve that carry-forward before creating a revision.',

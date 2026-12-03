@@ -32,6 +32,7 @@ const ALLOWED_METHODS: BillingPaymentMethod[] = [
 export async function activeCarryForwardRows(
   tx: Prisma.TransactionClient,
   versions: Array<{ id: string; invoiceNumber: string | null }>,
+  options: { allowDraftPreparation?: boolean } = {},
 ) {
   if (!versions.length) return [];
   const rows = await tx.billingManualInvoiceLine.findMany({
@@ -109,6 +110,18 @@ export async function activeCarryForwardRows(
         !rows.some((r) => r.invoiceId === latestSent?.id),
     );
     if (newerSent && !paymentReview) return [];
+    // A corrected draft can release preparation only, not issuance or cash activity.
+    // Never release if the latest issued or open destination still has a matching
+    // transfer in the open revision, or if destination cash requires allocation.
+    const draftPrepared =
+      options.allowDraftPreparation &&
+      row.invoice.status === 'SENT' &&
+      open &&
+      latestSent &&
+      open.revisionNumber > latestSent.revisionNumber &&
+      !hasPayments &&
+      !rows.some((r) => r.invoiceId === open.id);
+    if (draftPrepared) return [];
     return [
       {
         ...row,
@@ -187,6 +200,7 @@ export class BillingPaymentService {
         invoiceNumber: true,
         status: true,
         total: true,
+        revisionOfInvoiceId: true,
         payments: { orderBy: { createdAt: 'desc' } },
       },
     });
@@ -206,8 +220,35 @@ export class BillingPaymentService {
           : paid.gt(0)
             ? 'PARTIALLY_PAID'
             : 'UNPAID';
+    const root = invoice.revisionOfInvoiceId ?? invoice.id;
+    const family = await this.prisma.billingInvoice.findMany({
+      where: {
+        OR: [{ id: root }, { revisionOfInvoiceId: root }],
+        status: { not: 'VOID' },
+      },
+      include: { manualLines: true, payments: { where: { reversedAt: null } } },
+      orderBy: { revisionNumber: 'desc' },
+    });
+    const issued = family.find((v) => v.status === 'SENT');
+    const pending = family.find(
+      (v) =>
+        ['DRAFT', 'CONFIRMED'].includes(v.status) &&
+        (!issued || v.revisionNumber > issued.revisionNumber),
+    );
+    const snapshot = (v: NonNullable<typeof issued>) => ({
+      invoiceId: v.id,
+      invoiceNumber: v.invoiceNumber ?? v.id,
+      status: v.status,
+      total: v.total.toFixed(2),
+      balance: Prisma.Decimal.max(
+        0,
+        this.familyBalance(v, family).balance,
+      ).toFixed(2),
+    });
     return {
       invoiceId,
+      issuedBalance: issued ? snapshot(issued) : null,
+      projectedBalance: pending ? snapshot(pending) : null,
       total: invoice.total.toFixed(2),
       paid: paid.toFixed(2),
       balance: balance.toFixed(2),
@@ -778,7 +819,10 @@ export class BillingPaymentService {
       },
       select: { id: true, invoiceNumber: true },
     });
-    const externalRows = await activeCarryForwardRows(tx, versions);
+    const externalRows = await activeCarryForwardRows(tx, versions, {
+      allowDraftPreparation: true,
+    });
+    const issuanceConflicts = await activeCarryForwardRows(tx, versions);
     const carryForwardConflicts = externalRows.map((row) => ({
       lineId: row.id,
       invoiceId: row.invoiceId,
@@ -810,6 +854,8 @@ export class BillingPaymentService {
       suggestion,
       blocker,
       carryForwardConflicts,
+      pendingDestinationSend:
+        !carryForwardConflicts.length && issuanceConflicts.length > 0,
     };
   }
 
@@ -828,6 +874,7 @@ export class BillingPaymentService {
       automatic: c.automatic,
       blocker: c.blocker,
       carryForwardConflicts: c.carryForwardConflicts,
+      pendingDestinationSend: c.pendingDestinationSend,
       lastBilledMonth: c.lastBilledMonth ?? null,
     };
   }

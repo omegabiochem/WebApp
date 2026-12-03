@@ -330,7 +330,16 @@ type InvoiceRevisionHistoryRow = {
   createdAt: string;
 };
 
+type InvoiceBalanceVersion = {
+  invoiceId: string;
+  invoiceNumber: string;
+  status: BillingInvoiceStatus;
+  total: string;
+  balance: string;
+};
 type InvoicePaymentSummary = {
+  issuedBalance?: InvoiceBalanceVersion | null;
+  projectedBalance?: InvoiceBalanceVersion | null;
   invoiceId: string;
   total: string;
   paid: string;
@@ -1922,6 +1931,7 @@ export default function BillingDashboard() {
       rows: Array<{ month: string; rate: number; amount: string }>;
       automatic: boolean;
       blocker: string | null;
+      pendingDestinationSend?: boolean;
       carryForwardConflicts?: Array<{
         lineId: string;
         invoiceId: string;
@@ -4815,6 +4825,8 @@ export default function BillingDashboard() {
       setInvoiceDetail(updated);
       setDraftAdjustment(updated.adjustmentAmount ?? "0.00");
       setDraftNotes(updated.notes ?? "");
+      setRevisionInterestPreview(null);
+      await fetchPaymentSummary(invoiceDetail.id);
       await loadPriorOutstanding(invoiceDetail.id);
       await refreshAll();
       toast.success("Manual previous-month charge removed");
@@ -10855,6 +10867,16 @@ export default function BillingDashboard() {
                                             )}
                                           </div>
                                         )}
+                                        {preview.pendingDestinationSend && (
+                                          <p className="rounded border border-amber-200 bg-amber-50 p-2 text-amber-900">
+                                            The carried charge was removed from
+                                            the destination revision. You may
+                                            apply interest to this draft now.
+                                            Send the corrected destination
+                                            revision before confirming this
+                                            invoice.
+                                          </p>
+                                        )}
                                         {preview.blocker && (
                                           <p className="text-rose-800 font-semibold">
                                             {preview.blocker}
@@ -10892,7 +10914,7 @@ export default function BillingDashboard() {
                                                 ? "If this import was unintended, open the destination and remove only the matching outstanding balance line. Then reopen this revision and recalculate interest."
                                                 : conflict.paymentReview
                                                   ? "The destination has payments. Review their allocation with accounting before returning the balance; automatic reconciliation is blocked."
-                                                  : "Create or open a destination revision, remove the matching outstanding balance, confirm and send the corrected revision. Then return here and recalculate interest."}
+                                                  : "Create or open a destination revision and remove the matching outstanding balance. Return here and recalculate interest. Send the destination revision before confirming this source invoice."}
                                             </p>
                                             <Button
                                               variant="secondary"
@@ -10915,9 +10937,12 @@ export default function BillingDashboard() {
                                                   }{" "}
                                                   (
                                                   {conflict.openRevision.status}
-                                                  ). Reconciliation is not
-                                                  effective until the corrected
-                                                  revision is SENT.
+                                                  ). Removing the matching
+                                                  charge allows draft interest
+                                                  preparation; final
+                                                  reconciliation requires
+                                                  sending the corrected
+                                                  revision.
                                                 </p>
                                                 <Button
                                                   variant="secondary"
@@ -11445,6 +11470,55 @@ export default function BillingDashboard() {
                           </div>
                         </div>
 
+                        {paymentSummary?.invoiceId === invoiceDetail.id &&
+                          (paymentSummary.projectedBalance ||
+                            (paymentSummary.issuedBalance &&
+                              paymentSummary.issuedBalance.invoiceId !==
+                                invoiceDetail.id)) && (
+                            <div className="mt-4 space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+                              <h3 className="font-semibold">
+                                Outstanding balance — revision status
+                              </h3>
+                              {paymentSummary.issuedBalance && (
+                                <div className="flex justify-between gap-2">
+                                  <span>
+                                    Latest issued (
+                                    {paymentSummary.issuedBalance.invoiceNumber}
+                                    )
+                                  </span>
+                                  <b>
+                                    {money(
+                                      paymentSummary.issuedBalance.balance,
+                                    )}
+                                  </b>
+                                </div>
+                              )}
+                              {paymentSummary.projectedBalance && (
+                                <div className="flex justify-between gap-2 text-emerald-700">
+                                  <span>
+                                    Revised outstanding (
+                                    {
+                                      paymentSummary.projectedBalance
+                                        .invoiceNumber
+                                    }{" "}
+                                    · {paymentSummary.projectedBalance.status})
+                                  </span>
+                                  <b>
+                                    {money(
+                                      paymentSummary.projectedBalance.balance,
+                                    )}
+                                  </b>
+                                </div>
+                              )}
+                              {paymentSummary.projectedBalance && (
+                                <p className="text-xs text-slate-500">
+                                  Projected balance updates as the revision
+                                  changes. The issued balance remains effective
+                                  until the revision is sent.
+                                </p>
+                              )}
+                            </div>
+                          )}
                         {(invoiceDetail.status === "CONFIRMED" ||
                           invoiceDetail.status === "SENT") && (
                           <div className="mt-5 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
