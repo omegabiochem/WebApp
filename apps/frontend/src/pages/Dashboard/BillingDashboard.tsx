@@ -1909,6 +1909,30 @@ export default function BillingDashboard() {
     null,
   );
 
+  const [revisionInterestMonth, setRevisionInterestMonth] = useState(
+    todayDateInput().slice(0, 7),
+  );
+  const [revisionInterestPreview, setRevisionInterestPreview] =
+    useState<null | {
+      invoiceId: string;
+      sourceInvoiceNumber: string;
+      dueDate: string;
+      month: string;
+      balance: string;
+      rows: Array<{ month: string; rate: number; amount: string }>;
+      automatic: boolean;
+      blocker: string | null;
+      lastBilledMonth: string | null;
+    }>(null);
+  const [revisionInterestSelected, setRevisionInterestSelected] = useState<
+    string[]
+  >([]);
+  const [revisionInterestOverrides, setRevisionInterestOverrides] = useState<
+    Record<string, string>
+  >({});
+  const [revisionInterestReason, setRevisionInterestReason] = useState("");
+  const [revisionInterestError, setRevisionInterestError] = useState("");
+
   const [priorOutstanding, setPriorOutstanding] = useState<
     Array<{
       invoiceId: string;
@@ -3278,6 +3302,81 @@ export default function BillingDashboard() {
     }
   }
 
+  async function loadRevisionInterest(id: string, month: string) {
+    setWorking("PREVIEW_REVISION_INTEREST");
+    setRevisionInterestPreview(null);
+    setRevisionInterestError("");
+    setRevisionInterestOverrides({});
+    setRevisionInterestReason("");
+    try {
+      const result = await api<NonNullable<typeof revisionInterestPreview>>(
+        `/billing/invoices/${id}/revision-interest?month=${encodeURIComponent(month)}`,
+      );
+      setRevisionInterestPreview(result);
+      setRevisionInterestSelected(result.rows.map((r) => r.month));
+    } catch (error: any) {
+      setRevisionInterestError(extractMessage(error));
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  async function addRevisionInterest() {
+    if (
+      !invoiceDetail ||
+      !revisionInterestPreview ||
+      revisionInterestPreview.invoiceId !== invoiceDetail.id ||
+      !isManager
+    )
+      return;
+    setWorking("ADD_REVISION_INTEREST");
+    try {
+      await api(`/billing/invoices/${invoiceDetail.id}/revision-interest`, {
+        method: "POST",
+        body: JSON.stringify({
+          month: revisionInterestMonth,
+          months: revisionInterestSelected,
+          overrides: Object.fromEntries(
+            Object.entries(revisionInterestOverrides).filter(
+              ([m, v]) =>
+                revisionInterestSelected.includes(m) && v.trim() !== "",
+            ),
+          ),
+          reason: revisionInterestReason,
+          expectedBalance: revisionInterestPreview.balance,
+        }),
+      });
+      setRevisionInterestPreview(null);
+      await reloadSelectedInvoice(invoiceDetail.id);
+      await refreshAll();
+      toast.success("Interest charges added");
+    } catch (error: any) {
+      toast.error(extractMessage(error));
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  async function removeRevisionInterest(lineId: string) {
+    if (!invoiceDetail || !isManager) return;
+    if (!window.confirm("Remove this interest charge from the draft?")) return;
+    setWorking("REMOVE_REVISION_INTEREST");
+    try {
+      await api(
+        `/billing/invoices/${invoiceDetail.id}/manual-lines/${lineId}`,
+        { method: "DELETE" },
+      );
+      setRevisionInterestPreview(null);
+      await reloadSelectedInvoice(invoiceDetail.id);
+      await refreshAll();
+      toast.success("Interest removed");
+    } catch (error: any) {
+      toast.error(extractMessage(error));
+    } finally {
+      setWorking(null);
+    }
+  }
+
   async function loadPriorOutstanding(id: string, month = priorInterestMonth) {
     setLoadingPriorOutstanding(true);
     try {
@@ -3343,6 +3442,9 @@ export default function BillingDashboard() {
 
   async function openInvoice(id: string) {
     cancelPaymentEdit();
+    setRevisionInterestPreview(null);
+    setRevisionInterestError("");
+    setRevisionInterestMonth(todayDateInput().slice(0, 7));
     setSelectedInvoiceId(id);
     setPaymentSummary(null);
     setDetailLoading(true);
@@ -5911,8 +6013,14 @@ export default function BillingDashboard() {
 
   const previousMonthManualLines = useMemo(
     () =>
-      (invoiceDetail?.manualLines ?? []).filter((line) =>
-        String(line.description ?? "").startsWith(PREVIOUS_MONTH_MANUAL_PREFIX),
+      (invoiceDetail?.manualLines ?? []).filter(
+        (line) =>
+          String(line.description ?? "").startsWith(
+            PREVIOUS_MONTH_MANUAL_PREFIX,
+          ) &&
+          !String(line.description).startsWith(
+            "Previous Month Pending: Interest on outstanding ",
+          ),
       ),
     [invoiceDetail?.manualLines],
   );
@@ -9466,36 +9574,13 @@ export default function BillingDashboard() {
                                 isManager && (
                                   <div className="mt-4 rounded-xl border border-orange-200 bg-white p-4">
                                     <h4 className="text-sm font-semibold text-slate-900">
-                                      Outstanding invoices and revision interest
+                                      Outstanding invoices from earlier months
                                     </h4>
                                     <p className="mt-1 text-xs text-slate-500">
-                                      Select a balance to carry forward. For
-                                      this invoice's own revision, only interest
-                                      is added because the principal is already
-                                      included.
+                                      Select an unpaid balance from a different
+                                      invoice. Use the separate Interest Charges
+                                      section for this revision.
                                     </p>
-                                    {invoiceDetail.revisionOfInvoiceId && (
-                                      <label className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-                                        Interest through month (own revision)
-                                        <input
-                                          type="month"
-                                          className="rounded border px-2 py-1"
-                                          value={priorInterestMonth}
-                                          disabled={
-                                            loadingPriorOutstanding || !!working
-                                          }
-                                          onChange={(e) => {
-                                            setPriorInterestMonth(
-                                              e.target.value,
-                                            );
-                                            void loadPriorOutstanding(
-                                              invoiceDetail.id,
-                                              e.target.value,
-                                            );
-                                          }}
-                                        />
-                                      </label>
-                                    )}
                                     {loadingPriorOutstanding ? (
                                       <div className="mt-3">
                                         <Spinner dark />
@@ -10554,6 +10639,257 @@ export default function BillingDashboard() {
                                   invoice first. This adds all unapplied
                                   payments as deductions.
                                 </p>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      {!!invoiceDetail.revisionOfInvoiceId &&
+                        invoiceDetail.invoiceKind === "REPORT" && (
+                          <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 space-y-3">
+                            <div className="font-semibold text-rose-800">
+                              Interest Charges
+                            </div>
+                            {invoiceDetail.manualLines
+                              .filter((l) =>
+                                l.description.startsWith(
+                                  "Previous Month Pending: Interest on outstanding ",
+                                ),
+                              )
+                              .map((line) => (
+                                <div
+                                  key={line.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 text-sm text-rose-800"
+                                >
+                                  <span>
+                                    {previousMonthChargeDisplay(
+                                      line.description,
+                                    )}
+                                  </span>
+                                  <b>{money(line.amount)}</b>
+                                  {isManager &&
+                                    invoiceDetail.status === "DRAFT" && (
+                                      <button
+                                        disabled={!!working}
+                                        type="button"
+                                        className="underline text-xs"
+                                        onClick={() =>
+                                          void removeRevisionInterest(line.id)
+                                        }
+                                      >
+                                        Remove / recalculate
+                                      </button>
+                                    )}
+                                </div>
+                              ))}
+                            {isManager && invoiceDetail.status === "DRAFT" && (
+                              <>
+                                <div className="flex flex-wrap items-center gap-2 text-sm">
+                                  <label>
+                                    Calculate through{" "}
+                                    <input
+                                      type="month"
+                                      className="rounded border px-2 py-1"
+                                      value={revisionInterestMonth}
+                                      max={todayDateInput().slice(0, 7)}
+                                      disabled={!!working}
+                                      onChange={(e) => {
+                                        setRevisionInterestMonth(
+                                          e.target.value,
+                                        );
+                                        setRevisionInterestPreview(null);
+                                        setRevisionInterestError("");
+                                      }}
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !!working || !revisionInterestMonth
+                                    }
+                                    className="rounded-lg bg-rose-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                                    onClick={() =>
+                                      void loadRevisionInterest(
+                                        invoiceDetail.id,
+                                        revisionInterestMonth,
+                                      )
+                                    }
+                                  >
+                                    + Add Interest Charges
+                                  </button>
+                                </div>
+                                {revisionInterestError && (
+                                  <p className="text-sm text-rose-800">
+                                    {revisionInterestError}
+                                  </p>
+                                )}
+                                {revisionInterestPreview?.invoiceId ===
+                                  invoiceDetail.id &&
+                                  (() => {
+                                    const preview = revisionInterestPreview;
+                                    let running = Math.round(
+                                      Number(preview.balance) * 100,
+                                    );
+                                    const rows = preview.rows.map((row) => {
+                                      const selected =
+                                        revisionInterestSelected.includes(
+                                          row.month,
+                                        );
+                                      const override =
+                                        revisionInterestOverrides[row.month];
+                                      const cents = override?.trim()
+                                        ? Math.round(Number(override) * 100)
+                                        : Math.round(
+                                            (running * row.rate) / 100,
+                                          );
+                                      if (selected) running += cents;
+                                      return { ...row, selected, cents };
+                                    });
+                                    const interest =
+                                      running -
+                                      Math.round(Number(preview.balance) * 100);
+                                    return (
+                                      <div className="rounded-lg border border-rose-200 bg-white p-3 space-y-2 text-sm">
+                                        <div>
+                                          Source:{" "}
+                                          <b>{preview.sourceInvoiceNumber}</b> ·
+                                          Original due date:{" "}
+                                          {new Date(
+                                            preview.dueDate,
+                                          ).toLocaleDateString("en-US", {
+                                            timeZone: "America/New_York",
+                                          })}
+                                        </div>
+                                        <div>
+                                          Outstanding balance:{" "}
+                                          <b>{money(preview.balance)}</b>
+                                        </div>
+                                        {preview.blocker && (
+                                          <p className="text-rose-800 font-semibold">
+                                            {preview.blocker}
+                                          </p>
+                                        )}
+                                        {!preview.automatic && (
+                                          <p className="text-amber-800">
+                                            Payment dates or previous interest
+                                            require review. Suggestions use the
+                                            current unpaid balance, not a
+                                            reconstructed historical balance.
+                                            Confirm the amounts and enter an
+                                            approval reason.
+                                          </p>
+                                        )}
+                                        {!rows.length && (
+                                          <p>
+                                            No new interest months available.
+                                          </p>
+                                        )}
+                                        {rows.map((row) => (
+                                          <div
+                                            key={row.month}
+                                            className="flex flex-wrap gap-2 items-center"
+                                          >
+                                            <label className="flex gap-2 items-center">
+                                              <input
+                                                type="checkbox"
+                                                checked={row.selected}
+                                                onChange={(e) =>
+                                                  setRevisionInterestSelected(
+                                                    (prev) =>
+                                                      e.target.checked
+                                                        ? [...prev, row.month]
+                                                        : prev.filter(
+                                                            (m) =>
+                                                              m !== row.month,
+                                                          ),
+                                                  )
+                                                }
+                                              />
+                                              {billingMonthLabel(row.month)} ·{" "}
+                                              {row.rate}%
+                                            </label>
+                                            <b className="text-rose-800">
+                                              {money(row.cents / 100)}
+                                            </b>
+                                            <input
+                                              type="number"
+                                              min="0.01"
+                                              step="0.01"
+                                              placeholder="Override amount ($)"
+                                              aria-label={`Override ${row.month} interest amount`}
+                                              className="rounded border px-2 py-1 w-44"
+                                              value={
+                                                revisionInterestOverrides[
+                                                  row.month
+                                                ] ?? ""
+                                              }
+                                              disabled={
+                                                !row.selected || !!working
+                                              }
+                                              onChange={(e) =>
+                                                setRevisionInterestOverrides(
+                                                  (prev) => ({
+                                                    ...prev,
+                                                    [row.month]: e.target.value,
+                                                  }),
+                                                )
+                                              }
+                                            />
+                                          </div>
+                                        ))}
+                                        <label className="block text-xs">
+                                          Approval reason (required for
+                                          overrides, skipped months or
+                                          historical review; skipped earlier
+                                          months are treated as waived)
+                                          <input
+                                            className="block w-full rounded border px-2 py-1"
+                                            value={revisionInterestReason}
+                                            onChange={(e) =>
+                                              setRevisionInterestReason(
+                                                e.target.value,
+                                              )
+                                            }
+                                          />
+                                        </label>
+                                        <div className="font-semibold text-rose-800">
+                                          Additional interest:{" "}
+                                          {money(interest / 100)} · Revised
+                                          total: {money(running / 100)}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          className="rounded bg-rose-700 px-3 py-2 text-white disabled:opacity-50"
+                                          disabled={
+                                            !!working ||
+                                            !!preview.blocker ||
+                                            !revisionInterestSelected.length ||
+                                            !Number.isFinite(interest) ||
+                                            interest <= 0 ||
+                                            rows.some(
+                                              (r) =>
+                                                r.selected &&
+                                                (!Number.isFinite(r.cents) ||
+                                                  r.cents <= 0),
+                                            ) ||
+                                            ((!preview.automatic ||
+                                              rows.some(
+                                                (r) =>
+                                                  !r.selected ||
+                                                  !!revisionInterestOverrides[
+                                                    r.month
+                                                  ]?.trim(),
+                                              )) &&
+                                              !revisionInterestReason.trim())
+                                          }
+                                          onClick={() =>
+                                            void addRevisionInterest()
+                                          }
+                                        >
+                                          Apply selected interest
+                                        </button>
+                                      </div>
+                                    );
+                                  })()}
                               </>
                             )}
                           </div>

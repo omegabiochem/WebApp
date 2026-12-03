@@ -1631,12 +1631,22 @@ export class BillingPdfService {
           )
         : [];
 
+    const revisionInterestLines = (invoice.manualLines ?? []).filter(
+      (line: any) =>
+        String(line.description ?? '').startsWith(
+          'Previous Month Pending: Interest on outstanding ',
+        ),
+    );
     const previousMonthManualLines =
       invoice.invoiceKind === 'REPORT'
-        ? (invoice.manualLines ?? []).filter((line: any) =>
-            String(line?.description ?? '').startsWith(
-              PREVIOUS_MONTH_MANUAL_PREFIX,
-            ),
+        ? (invoice.manualLines ?? []).filter(
+            (line: any) =>
+              String(line?.description ?? '').startsWith(
+                PREVIOUS_MONTH_MANUAL_PREFIX,
+              ) &&
+              !String(line.description).startsWith(
+                'Previous Month Pending: Interest on outstanding ',
+              ),
           )
         : [];
 
@@ -2443,6 +2453,46 @@ export class BillingPdfService {
       }
     }
 
+    if (invoice.invoiceKind === 'REPORT' && revisionInterestLines.length) {
+      const red = rgb(0.72, 0.08, 0.08);
+      if (y < BOTTOM + 65) {
+        page = pdf.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
+        y = PAGE_HEIGHT - TOP;
+      }
+      y = this.drawReportSectionHeader(page, y, 'INTEREST CHARGES', bold);
+      for (const line of revisionInterestLines) {
+        const parts = this.wrapText(
+          displayPreviousMonthCharge(line.description),
+          68,
+        );
+        for (let i = 0; i < parts.length; i++) {
+          if (y < BOTTOM + 28) {
+            page = pdf.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
+            y = PAGE_HEIGHT - TOP;
+          }
+          page.drawText(parts[i], {
+            x: LEFT + 8,
+            y: y - 10,
+            size: 7,
+            font: regular,
+            color: red,
+          });
+          if (i === 0)
+            this.drawRight(
+              page,
+              this.money(Number(line.amount)),
+              PAGE_WIDTH - RIGHT - 8,
+              y - 10,
+              8,
+              bold,
+              { color: red },
+            );
+          y -= 12;
+        }
+        y -= 5;
+      }
+    }
+
     const completedPayments = (invoice.manualLines ?? []).filter((line: any) =>
       String(line.description ?? '').startsWith('Completed Payment: '),
     );
@@ -2482,7 +2532,7 @@ export class BillingPdfService {
 
     ===================================================== */
 
-    if (y < BOTTOM + 190) {
+    if (y < BOTTOM + 215) {
       page = pdf.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
 
       // Continuation pages intentionally omit the full invoice header.
@@ -2626,6 +2676,31 @@ export class BillingPdfService {
        * simply explains the difference between department totals
        * and the final invoice TOTAL.
        */
+      if (revisionInterestLines.length) {
+        const red = rgb(0.72, 0.08, 0.08);
+        page.drawText('Interest Charges', {
+          x: labelX,
+          y,
+          size: 9,
+          font: bold,
+          color: red,
+        });
+        this.drawRight(
+          page,
+          this.money(
+            revisionInterestLines.reduce(
+              (sum: number, line: any) => sum + Number(line.amount),
+              0,
+            ),
+          ),
+          amountRight,
+          y,
+          9,
+          bold,
+          { color: red },
+        );
+        y -= 17;
+      }
       if (completedPayments.length) {
         const green = rgb(0.08, 0.45, 0.18);
         const paid = completedPayments.reduce(

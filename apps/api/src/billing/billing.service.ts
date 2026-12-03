@@ -5055,6 +5055,56 @@ export class BillingService {
         }
       }
 
+      if (invoice.revisionOfInvoiceId) {
+        const interestPrefix =
+          'Previous Month Pending: Interest on outstanding ';
+        const latestSent = await tx.billingInvoice.findFirst({
+          where: {
+            status: 'SENT',
+            OR: [
+              { id: invoice.revisionOfInvoiceId },
+              { revisionOfInvoiceId: invoice.revisionOfInvoiceId },
+            ],
+          },
+          orderBy: { revisionNumber: 'desc' },
+          include: { manualLines: true },
+        });
+        const inherited =
+          latestSent?.manualLines.filter((line) =>
+            line.description.startsWith(interestPrefix),
+          ) ?? [];
+        if (
+          existing.description.startsWith(interestPrefix) &&
+          inherited.some(
+            (line) =>
+              line.description === existing.description &&
+              line.amount.eq(existing.amount),
+          )
+        ) {
+          throw new BadRequestException(
+            'Previously sent interest cannot be removed here. Only newly added draft interest can be removed.',
+          );
+        }
+        if (existing.description.startsWith('Completed Payment: ')) {
+          const draftInterest = await tx.billingManualInvoiceLine.findMany({
+            where: { invoiceId, description: { startsWith: interestPrefix } },
+          });
+          if (
+            draftInterest.some(
+              (line) =>
+                !inherited.some(
+                  (old) =>
+                    old.description === line.description &&
+                    old.amount.eq(line.amount),
+                ),
+            )
+          )
+            throw new BadRequestException(
+              'Remove newly added interest before changing completed payment deductions.',
+            );
+        }
+      }
+
       await tx.billingManualInvoiceLine.delete({
         where: {
           id: lineId,
@@ -5516,6 +5566,68 @@ export class BillingService {
 
       if (total.lt(0)) {
         throw new BadRequestException('Invoice total cannot be negative');
+      }
+
+      // Revalidate the basis of newly added interest if other draft charges changed.
+      if (invoice.revisionOfInvoiceId) {
+        const prefix = 'Previous Month Pending: Interest on outstanding ';
+        const family = await tx.billingInvoice.findMany({
+          where: {
+            status: 'SENT',
+            OR: [
+              { id: invoice.revisionOfInvoiceId },
+              { revisionOfInvoiceId: invoice.revisionOfInvoiceId },
+            ],
+          },
+          include: {
+            manualLines: true,
+            payments: { where: { reversedAt: null } },
+          },
+          orderBy: { revisionNumber: 'desc' },
+        });
+        const source = family[0];
+        const existingInterest =
+          source?.manualLines.filter((line) =>
+            line.description.startsWith(prefix),
+          ) ?? [];
+        const draftInterest = invoice.manualLines.filter((line) =>
+          line.description.startsWith(prefix),
+        );
+        const newInterest = draftInterest.filter(
+          (line) =>
+            !existingInterest.some(
+              (old) =>
+                old.description === line.description &&
+                old.amount.eq(line.amount),
+            ),
+        );
+        if (newInterest.length) {
+          if (!source)
+            throw new BadRequestException('Original sent invoice is missing');
+          const represented = new Set(
+            source.manualLines.flatMap((line) => {
+              const match = /^Completed Payment: \[([^\]]+)\]/.exec(
+                line.description,
+              );
+              return match ? [match[1]] : [];
+            }),
+          );
+          const paid = family
+            .flatMap((v) => v.payments)
+            .filter((payment) => !represented.has(payment.id))
+            .reduce(
+              (sum, payment) => sum.plus(payment.amount),
+              new Prisma.Decimal(0),
+            );
+          const newInterestTotal = newInterest.reduce(
+            (sum, line) => sum.plus(line.amount),
+            new Prisma.Decimal(0),
+          );
+          if (!total.minus(newInterestTotal).eq(source.total.minus(paid)))
+            throw new BadRequestException(
+              'The outstanding balance changed. Remove and recalculate the draft interest before confirming.',
+            );
+        }
       }
 
       /*
