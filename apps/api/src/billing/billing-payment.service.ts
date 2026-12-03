@@ -25,6 +25,106 @@ const ALLOWED_METHODS: BillingPaymentMethod[] = [
   'OTHER',
 ];
 
+/** Resolve carry-forward lines against the latest issued destination revision.
+ * Historical sent invoices remain immutable. A draft/confirmed replacement is
+ * not effective until SENT. Any active destination payments require review.
+ */
+export async function activeCarryForwardRows(
+  tx: Prisma.TransactionClient,
+  versions: Array<{ id: string; invoiceNumber: string | null }>,
+) {
+  if (!versions.length) return [];
+  const rows = await tx.billingManualInvoiceLine.findMany({
+    where: {
+      OR: versions.flatMap((v) => [
+        {
+          description: {
+            startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
+          },
+        },
+        {
+          description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
+        },
+      ]),
+      invoiceId: { notIn: versions.map((v) => v.id) },
+      invoice: { status: { not: 'VOID' } },
+    },
+    select: {
+      id: true,
+      description: true,
+      amount: true,
+      invoiceId: true,
+      invoice: {
+        select: {
+          id: true,
+          invoiceNumber: true,
+          status: true,
+          revisionOfInvoiceId: true,
+          revisionNumber: true,
+        },
+      },
+    },
+    orderBy: { createdAt: 'asc' },
+  });
+  if (!rows.length) return [];
+  const roots = [
+    ...new Set(rows.map((r) => r.invoice.revisionOfInvoiceId ?? r.invoiceId)),
+  ];
+  const destinations = await tx.billingInvoice.findMany({
+    where: {
+      OR: [{ id: { in: roots } }, { revisionOfInvoiceId: { in: roots } }],
+    },
+    select: {
+      id: true,
+      invoiceNumber: true,
+      revisionOfInvoiceId: true,
+      revisionNumber: true,
+      status: true,
+      payments: { where: { reversedAt: null }, select: { id: true } },
+    },
+    orderBy: { revisionNumber: 'desc' },
+  });
+  return rows.flatMap((row) => {
+    const root = row.invoice.revisionOfInvoiceId ?? row.invoiceId;
+    const family = destinations.filter(
+      (v) => (v.revisionOfInvoiceId ?? v.id) === root,
+    );
+    const latestSent = family.find((v) => v.status === 'SENT');
+    const open = family.find(
+      (v) =>
+        ['DRAFT', 'CONFIRMED'].includes(v.status) &&
+        v.revisionNumber > row.invoice.revisionNumber,
+    );
+    const newerSent =
+      row.invoice.status === 'SENT' &&
+      latestSent &&
+      latestSent.revisionNumber > row.invoice.revisionNumber;
+    // If the latest issued version still contains the transfer, its own row
+    // remains in this result. Only release a removed historical transfer when
+    // no destination cash payments need allocation/reconciliation.
+    const hasPayments = family.some((v) => v.payments.length > 0);
+    const paymentReview = Boolean(
+      newerSent &&
+        hasPayments &&
+        !rows.some((r) => r.invoiceId === latestSent?.id),
+    );
+    if (newerSent && !paymentReview) return [];
+    return [
+      {
+        ...row,
+        openRevision: open
+          ? {
+              id: open.id,
+              invoiceNumber: open.invoiceNumber ?? open.id,
+              status: open.status,
+            }
+          : null,
+        paymentReview,
+      },
+    ];
+  });
+}
+
 @Injectable()
 export class BillingPaymentService {
   constructor(private readonly prisma: PrismaService) {}
@@ -56,22 +156,8 @@ export class BillingPaymentService {
       where: { OR: [{ id: root }, { revisionOfInvoiceId: root }] },
       select: { id: true, invoiceNumber: true },
     });
-    const carried = await tx.billingManualInvoiceLine.findFirst({
-      where: {
-        OR: versions.flatMap((v) => [
-          {
-            description: {
-              startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
-            },
-          },
-          {
-            description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
-          },
-        ]),
-        invoice: { status: { not: 'VOID' } },
-      },
-    });
-    if (carried)
+    const carried = await activeCarryForwardRows(tx, versions);
+    if (carried.length)
       throw new BadRequestException(
         'This balance is carried forward to another invoice. Remove the draft carry-forward or record payments on the destination invoice.',
       );
@@ -692,30 +778,7 @@ export class BillingPaymentService {
       },
       select: { id: true, invoiceNumber: true },
     });
-    const externalRows = await tx.billingManualInvoiceLine.findMany({
-      where: {
-        OR: versions.flatMap((v) => [
-          {
-            description: {
-              startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
-            },
-          },
-          {
-            description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
-          },
-        ]),
-        invoiceId: { notIn: versions.map((v) => v.id) },
-        invoice: { status: { not: 'VOID' } },
-      },
-      select: {
-        id: true,
-        description: true,
-        amount: true,
-        invoiceId: true,
-        invoice: { select: { invoiceNumber: true, status: true } },
-      },
-      orderBy: { createdAt: 'asc' },
-    });
+    const externalRows = await activeCarryForwardRows(tx, versions);
     const carryForwardConflicts = externalRows.map((row) => ({
       lineId: row.id,
       invoiceId: row.invoiceId,
@@ -723,6 +786,8 @@ export class BillingPaymentService {
       status: row.invoice.status,
       amount: row.amount.toFixed(2),
       description: row.description,
+      openRevision: row.openRevision,
+      paymentReview: row.paymentReview,
     }));
     const blocker =
       carryForwardConflicts.length > 0
@@ -776,6 +841,7 @@ export class BillingPaymentService {
       overrides?: Record<string, string>;
       reason?: string;
       expectedBalance: string;
+      interestBase?: string;
     },
   ) {
     this.assertManager(user);
@@ -806,6 +872,22 @@ export class BillingPaymentService {
           throw new BadRequestException(
             'Select at least one distinct interest month',
           );
+        // An approved override changes only the calculation base, never receivables.
+        const rawBase = input.interestBase;
+        if (
+          rawBase !== undefined &&
+          (typeof rawBase !== 'string' || !/^\d+(?:\.\d{1,2})?$/.test(rawBase))
+        )
+          throw new BadRequestException(
+            'Enter a valid interest calculation balance',
+          );
+        const interestBase =
+          rawBase === undefined ? c.balance : new Prisma.Decimal(rawBase);
+        if (interestBase.lte(0) || interestBase.gt(c.balance))
+          throw new BadRequestException(
+            'Interest calculation balance must be positive and cannot exceed the actual outstanding balance',
+          );
+        const baseOverridden = !interestBase.eq(c.balance);
         const available = c.suggestion.breakdown.filter((r) =>
           input.months.includes(r.month),
         );
@@ -820,6 +902,7 @@ export class BillingPaymentService {
           );
         if (
           (!c.automatic ||
+            baseOverridden ||
             Object.keys(overrides).length ||
             available.length !== c.suggestion.breakdown.length) &&
           !input.reason?.trim()
@@ -827,7 +910,7 @@ export class BillingPaymentService {
           throw new BadRequestException(
             'Enter a reason approving the interest calculation or skipped months',
           );
-        let running = c.balance;
+        let running = interestBase;
         const rows: Array<{
           month: string;
           rate: number;
@@ -857,11 +940,11 @@ export class BillingPaymentService {
           });
           running = running.plus(amount);
         }
-        const amount = running.minus(c.balance);
+        const amount = running.minus(interestBase);
         const line = await tx.billingManualInvoiceLine.create({
           data: {
             invoiceId: id,
-            description: `Previous Month Pending: Interest on outstanding ${c.source.invoiceNumber ?? c.source.id}; ${rows.map((r) => `${r.month} ${r.rate}% ($${r.amount})${r.overridden ? ' [manual rate]' : ''}`).join('; ')}`,
+            description: `Previous Month Pending: Interest on outstanding ${c.source.invoiceNumber ?? c.source.id}; ${rows.map((r) => `${r.month} ${r.rate}% ($${r.amount})${r.overridden ? ' [manual rate]' : ''}`).join('; ')}${baseOverridden ? `; calculation base $${interestBase.toFixed(2)} [manual rate]` : ''}`,
             quantity: 1,
             unitPrice: amount,
             amount,
@@ -891,9 +974,11 @@ export class BillingPaymentService {
               sourceInvoiceId: c.source.id,
               manualLineId: line.id,
               balance: c.balance.toFixed(2),
+              interestBase: interestBase.toFixed(2),
+              baseOverridden,
               rows,
               reason: input.reason?.trim() ?? null,
-              automatic: c.automatic,
+              automatic: c.automatic && !baseOverridden,
             },
           },
         });
@@ -956,19 +1041,28 @@ export class BillingPaymentService {
       },
       orderBy: { periodStart: 'desc' },
     });
-    const imported = await this.prisma.billingManualInvoiceLine.findMany({
+    const sourceRoots = [
+      ...new Set(sources.map((v) => v.revisionOfInvoiceId ?? v.id)),
+    ];
+    const allVersions = await this.prisma.billingInvoice.findMany({
       where: {
-        description: {
-          startsWith: 'Previous Month Pending: ',
-        },
-        invoice: { status: { not: 'VOID' } },
+        OR: [
+          { id: { in: sourceRoots } },
+          { revisionOfInvoiceId: { in: sourceRoots } },
+        ],
       },
-      select: {
-        description: true,
-        invoiceId: true,
-        invoice: { select: { invoiceNumber: true, status: true } },
-      },
+      select: { id: true, invoiceNumber: true, revisionOfInvoiceId: true },
     });
+    const imported = (
+      await Promise.all(
+        sourceRoots.map((root) =>
+          activeCarryForwardRows(
+            this.prisma,
+            allVersions.filter((v) => (v.revisionOfInvoiceId ?? v.id) === root),
+          ),
+        ),
+      )
+    ).flat();
     const importedIds = new Set(
       imported.flatMap((row) => {
         const match =
@@ -1195,22 +1289,8 @@ export class BillingPaymentService {
           )
         )
           throw new BadRequestException('Select the latest sent revision');
-        const existing = await tx.billingManualInvoiceLine.findFirst({
-          where: {
-            OR: versions.flatMap((v) => [
-              {
-                description: {
-                  startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
-                },
-              },
-              {
-                description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
-              },
-            ]),
-            invoice: { status: { not: 'VOID' } },
-          },
-        });
-        if (existing)
+        const existing = await activeCarryForwardRows(tx, versions);
+        if (existing.length)
           throw new BadRequestException(
             'This invoice balance has already been carried forward',
           );
