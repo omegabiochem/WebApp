@@ -364,15 +364,26 @@ export class BillingEmailService {
     // Postmark accepts comma-separated To recipients. Preserve all in history.
     const toEmail = toEmails.join(', ');
 
+    const emailType =
+      dto.emailType ??
+      (invoice.revisionOfInvoiceId || invoice.revisionNumber > 0
+        ? 'PENDING_PAYMENT'
+        : 'ORIGINAL');
     const subject =
       dto.subject?.trim() ||
-      `Invoice ${invoice.invoiceNumber} - Omega BioChem Lab`;
+      `${emailType === 'PENDING_PAYMENT' ? 'Pending Payment - ' : ''}Invoice ${invoice.invoiceNumber} - Omega BioChem Lab`;
 
     const messageBody =
       dto.messageBody?.trim() ||
-      `Please find attached invoice ${invoice.invoiceNumber} for your records.
+      (emailType === 'PENDING_PAYMENT'
+        ? `Please find attached the updated invoice reflecting your outstanding payment balance and applicable interest charges, if any.
 
-If you have any questions regarding this invoice, please contact Omega BioChem Lab.`;
+Kindly arrange payment of the outstanding balance at your earliest convenience.
+
+If you have any questions regarding this invoice, please contact Omega BioChem Lab.`
+        : `Please find attached invoice ${invoice.invoiceNumber} for your records.
+
+If you have any questions regarding this invoice, please contact Omega BioChem Lab.`);
 
     const sendPdf = dto.sendPdf !== false;
     const sendExcel = dto.sendExcel !== false;
@@ -392,7 +403,21 @@ If you have any questions regarding this invoice, please contact Omega BioChem L
     const initialDeliveryAt = new Date();
 
     if (invoice.status === 'CONFIRMED') {
-      const dueDate = this.addDays(initialDeliveryAt, 30);
+      let dueDate = this.addDays(initialDeliveryAt, 30);
+      if (invoice.revisionOfInvoiceId) {
+        const original = await this.prisma.billingInvoice.findUnique({
+          where: { id: invoice.revisionOfInvoiceId },
+          select: { dueDate: true, sentAt: true },
+        });
+        if (!original || (!original.dueDate && !original.sentAt)) {
+          throw new BadRequestException(
+            'Original invoice due date is unavailable; review the revision before sending',
+          );
+        }
+        dueDate = original.dueDate ?? this.addDays(original.sentAt!, 30);
+      } else if (emailType === 'PENDING_PAYMENT' && invoice.dueDate) {
+        dueDate = invoice.dueDate;
+      }
 
       await this.prisma.billingInvoice.update({
         where: {
@@ -465,6 +490,7 @@ If you have any questions regarding this invoice, please contact Omega BioChem L
         : null;
 
       const result = await this.mail.sendInvoiceEmail({
+        emailType,
         to: toEmail,
 
         cc: ccEmails,
@@ -577,6 +603,7 @@ If you have any questions regarding this invoice, please contact Omega BioChem L
         } ${invoice.invoiceNumber} to ${toEmail}`,
 
         changes: {
+          emailType,
           toEmail,
 
           ccEmails,
@@ -663,6 +690,7 @@ If you have any questions regarding this invoice, please contact Omega BioChem L
         details: `Failed to send ${invoice.invoiceNumber} to ${toEmail}`,
 
         changes: {
+          emailType,
           toEmail,
 
           ccEmails,
