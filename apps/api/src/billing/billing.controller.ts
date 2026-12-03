@@ -672,6 +672,24 @@ export class BillingController {
 
   ========================================================= */
 
+  @Get('invoices/:id/revision-interest')
+  previewRevisionInterest(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Query('month') month?: string,
+  ) {
+    return this.payments.previewRevisionInterest((req as any).user, id, month);
+  }
+
+  @Post('invoices/:id/revision-interest')
+  addRevisionInterest(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Body() body: Parameters<BillingPaymentService['addRevisionInterest']>[2],
+  ) {
+    return this.payments.addRevisionInterest((req as any).user, id, body);
+  }
+
   @Get('invoices/:id/outstanding-previous')
   getOutstandingPrevious(
     @Req() req: Request,
