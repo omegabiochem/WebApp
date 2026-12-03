@@ -22,11 +22,11 @@ function displayPreviousMonthCharge(value: unknown): string {
     .trim();
 
   const oldOutstanding =
-    /^Outstanding Invoice \[[^\]]+\]\s+(INV-[A-Za-z0-9-]+)\s*-\s*unpaid balance$/i.exec(
+    /^Outstanding Invoice \[[^\]]+\]\s+(INV-[A-Za-z0-9-]+)\s*-\s*unpaid balance(.*)$/i.exec(
       description,
     );
   if (oldOutstanding) {
-    return `Previous Month Outstanding Balance – Invoice ${oldOutstanding[1]}`;
+    return `Previous Month Outstanding Balance – Invoice ${oldOutstanding[1]}${oldOutstanding[2] ?? ''}`;
   }
 
   return description || 'Previous-month pending charge';
@@ -537,6 +537,34 @@ export class BillingExcelService {
       }
       cursor++;
     }
+    const completedPayments = invoice.manualLines.filter((line) =>
+      line.description.startsWith('Completed Payment: '),
+    );
+    if (invoice.invoiceKind === 'REPORT' && completedPayments.length) {
+      cursor = this.section(ws, 'COMPLETED PAYMENTS', cursor);
+      for (const line of completedPayments) {
+        const row = this.addRow(
+          ws,
+          [
+            '',
+            '',
+            line.description.replace(/^Completed Payment: \[([^\]]+)\]\s*/, ''),
+            '',
+            '',
+            '',
+            '',
+            this.num(line.amount),
+          ],
+          'FFE8F5E9',
+        );
+        row.eachCell({ includeEmpty: true }, (cell) => {
+          cell.font = { bold: true, color: { argb: 'FF166534' } };
+        });
+        row.getCell(8).numFmt = '"$"#,##0.00;-"$"#,##0.00';
+        cursor++;
+      }
+      cursor++;
+    }
     const deptSum = (dept: string) =>
       lines
         .filter(
@@ -573,6 +601,11 @@ export class BillingExcelService {
             ],
           ]
         : [];
+    if (completedPayments.length)
+      totals.push([
+        'Completed Payments',
+        completedPayments.reduce((sum, line) => sum + this.num(line.amount), 0),
+      ]);
     totals.push(
       ['Subtotal', this.num(invoice.subtotal)],
       ['Adjustment', this.num(invoice.adjustmentAmount)],
@@ -583,6 +616,13 @@ export class BillingExcelService {
       ws.getCell(cursor, 5).value = label;
       ws.getCell(cursor, 8).value = value;
       ws.getCell(cursor, 8).numFmt = '"$"#,##0.00;[Red]("$"#,##0.00)';
+      if (label === 'Completed Payments') {
+        ws.getCell(cursor, 5).font = ws.getCell(cursor, 8).font = {
+          bold: true,
+          color: { argb: 'FF166534' },
+        };
+        ws.getCell(cursor, 8).numFmt = '"$"#,##0.00;-"$"#,##0.00';
+      }
       if (label === 'TOTAL') {
         for (let col = 5; col <= 8; col++) {
           const c = ws.getCell(cursor, col);

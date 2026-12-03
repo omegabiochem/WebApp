@@ -97,12 +97,30 @@ export class BillingPaymentService {
       async (tx) => {
         const invoice = await tx.billingInvoice.findUnique({
           where: { id: invoiceId },
-          select: { id: true, status: true, total: true },
+          select: {
+            id: true,
+            status: true,
+            total: true,
+            revisionOfInvoiceId: true,
+            revisionNumber: true,
+          },
         });
         if (!invoice) throw new NotFoundException('Invoice not found');
         if (!['CONFIRMED', 'SENT'].includes(invoice.status))
           throw new BadRequestException(
             'Only confirmed or sent invoices accept payment',
+          );
+        const root = invoice.revisionOfInvoiceId ?? invoice.id;
+        const newer = await tx.billingInvoice.findFirst({
+          where: {
+            revisionOfInvoiceId: root,
+            revisionNumber: { gt: invoice.revisionNumber },
+            status: 'SENT',
+          },
+        });
+        if (newer)
+          throw new BadRequestException(
+            'Record payments on the latest sent revision',
           );
         const existing = await tx.billingInvoicePayment.aggregate({
           where: { invoiceId, reversedAt: null },
@@ -165,6 +183,16 @@ export class BillingPaymentService {
         if (!payment) throw new NotFoundException('Payment not found');
         if (payment.reversedAt)
           throw new BadRequestException('Payment already reversed');
+        const applied = await tx.billingManualInvoiceLine.findFirst({
+          where: {
+            description: { startsWith: `Completed Payment: [${payment.id}]` },
+            invoice: { status: { not: 'VOID' } },
+          },
+        });
+        if (applied)
+          throw new BadRequestException(
+            'Payment is applied to a non-void revision. Resolve the revision before reversing the payment.',
+          );
         const updated = await tx.billingInvoicePayment.update({
           where: { id: paymentId },
           data: {
@@ -196,6 +224,114 @@ export class BillingPaymentService {
     );
   }
 
+  /** Apply previously recorded, non-reversed payments once per revision. */
+  async applyCompletedPayments(user: AuthUser, invoiceId: string) {
+    this.assertManager(user);
+    return this.prisma.$transaction(
+      async (tx) => {
+        const target = await tx.billingInvoice.findUnique({
+          where: { id: invoiceId },
+          include: { manualLines: true },
+        });
+        if (
+          !target ||
+          target.status !== 'DRAFT' ||
+          !target.revisionOfInvoiceId ||
+          target.invoiceKind !== 'REPORT'
+        ) {
+          throw new BadRequestException(
+            'Open a draft report invoice revision first',
+          );
+        }
+        const family = {
+          OR: [
+            { id: target.revisionOfInvoiceId },
+            { revisionOfInvoiceId: target.revisionOfInvoiceId },
+          ],
+        };
+        const sources = await tx.billingInvoice.findMany({
+          where: { ...family, status: 'SENT' },
+          include: { payments: { where: { reversedAt: null } } },
+        });
+        const applied = new Set(
+          target.manualLines.flatMap((line) => {
+            const match = /^Completed Payment: \[([^\]]+)\]/.exec(
+              line.description,
+            );
+            return match ? [match[1]] : [];
+          }),
+        );
+        const pending = sources.flatMap((source) =>
+          source.payments
+            .filter((payment) => !applied.has(payment.id))
+            .map((payment) => ({ source, payment })),
+        );
+        if (!pending.length)
+          throw new BadRequestException(
+            'No unapplied completed payments. Record the payment on the latest sent invoice first.',
+          );
+        const deduction = pending.reduce(
+          (sum, row) => sum.plus(row.payment.amount),
+          new Prisma.Decimal(0),
+        );
+        if (deduction.gt(target.total))
+          throw new BadRequestException(
+            'Completed payments exceed the revised invoice total',
+          );
+        const ids: string[] = [];
+        for (const { source, payment } of pending) {
+          const amount = payment.amount.negated();
+          const line = await tx.billingManualInvoiceLine.create({
+            data: {
+              invoiceId,
+              description: `Completed Payment: [${payment.id}] Payment received - ${source.invoiceNumber ?? source.id}`,
+              quantity: 1,
+              unitPrice: amount,
+              amount,
+              createdBy: user.userId,
+              updatedBy: user.userId,
+            },
+          });
+          ids.push(line.id);
+        }
+        await tx.billingInvoice.update({
+          where: { id: invoiceId },
+          data: {
+            subtotal: { decrement: deduction },
+            total: { decrement: deduction },
+            updatedBy: user.userId,
+          },
+        });
+        await tx.auditTrail.create({
+          data: {
+            action: 'COMPLETED_PAYMENTS_APPLIED',
+            entity: 'BILLING_INVOICE',
+            entityId: invoiceId,
+            clientCode: target.clientCode,
+            userId: user.userId,
+            role: user.role,
+            ipAddress: getRequestContext()?.ip ?? null,
+            details: `Applied completed payments: $${deduction.toFixed(2)}`,
+            changes: {
+              paymentIds: pending.map((row) => row.payment.id),
+              manualLineIds: ids,
+              amount: deduction.negated().toFixed(2),
+            },
+          },
+        });
+        return { amount: deduction.toFixed(2), count: pending.length };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
+  }
+
+  private interestSuggestion(sentAt: Date | null, now = new Date()) {
+    const days = sentAt
+      ? Math.max(0, Math.floor((now.getTime() - sentAt.getTime()) / 86400000))
+      : 0;
+    return { days, rate: days > 60 ? 3 : days > 30 ? 2 : 0 };
+  }
+
   /** Prior-month invoice balances eligible for optional carry-forward. */
   async previousOutstanding(user: AuthUser, targetInvoiceId: string) {
     this.assertReader(user);
@@ -223,13 +359,16 @@ export class BillingPaymentService {
         periodStart: true,
         total: true,
         payments: { where: { reversedAt: null }, select: { amount: true } },
+        revisionOfInvoiceId: true,
+        revisionNumber: true,
+        sentAt: true,
       },
       orderBy: { periodStart: 'desc' },
     });
     const imported = await this.prisma.billingManualInvoiceLine.findMany({
       where: {
         description: {
-          startsWith: 'Previous Month Pending: Outstanding Invoice [',
+          startsWith: 'Previous Month Pending: ',
         },
         invoice: { status: { not: 'VOID' } },
       },
@@ -246,7 +385,28 @@ export class BillingPaymentService {
     );
     return {
       items: sources.flatMap((source) => {
-        if (importedIds.has(source.id)) return [];
+        const root = source.revisionOfInvoiceId ?? source.id;
+        if (
+          sources.some(
+            (other) =>
+              (other.revisionOfInvoiceId ?? other.id) === root &&
+              other.revisionNumber > source.revisionNumber,
+          )
+        )
+          return [];
+        if (
+          sources.some(
+            (other) =>
+              (other.revisionOfInvoiceId ?? other.id) === root &&
+              (importedIds.has(other.id) ||
+                imported.some(
+                  (row) =>
+                    row.description ===
+                    `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${other.invoiceNumber ?? other.id}`,
+                )),
+          )
+        )
+          return [];
         const paid = source.payments.reduce(
           (sum, payment) => sum.plus(payment.amount),
           new Prisma.Decimal(0),
@@ -261,6 +421,8 @@ export class BillingPaymentService {
             total: source.total.toFixed(2),
             paid: paid.toFixed(2),
             balance: balance.toFixed(2),
+            daysSinceSent: this.interestSuggestion(source.sentAt).days,
+            suggestedInterestRate: this.interestSuggestion(source.sentAt).rate,
           },
         ];
       }),
@@ -272,6 +434,7 @@ export class BillingPaymentService {
     user: AuthUser,
     targetInvoiceId: string,
     sourceInvoiceId: string,
+    options: { addInterest?: boolean; interestRate?: number } = {},
   ) {
     this.assertManager(user);
     if (!sourceInvoiceId)
@@ -300,11 +463,36 @@ export class BillingPaymentService {
           throw new BadRequestException(
             'Select a finalized older invoice for the same client',
           );
+        const root = source.revisionOfInvoiceId ?? source.id;
+        const versions = await tx.billingInvoice.findMany({
+          where: { OR: [{ id: root }, { revisionOfInvoiceId: root }] },
+          select: {
+            id: true,
+            status: true,
+            revisionNumber: true,
+            invoiceNumber: true,
+          },
+        });
+        if (
+          versions.some(
+            (v) =>
+              ['SENT', 'CONFIRMED'].includes(v.status) &&
+              v.revisionNumber > source.revisionNumber,
+          )
+        )
+          throw new BadRequestException('Select the latest sent revision');
         const existing = await tx.billingManualInvoiceLine.findFirst({
           where: {
-            description: {
-              startsWith: `Previous Month Pending: Outstanding Invoice [${source.id}]`,
-            },
+            OR: versions.flatMap((v) => [
+              {
+                description: {
+                  startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
+                },
+              },
+              {
+                description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
+              },
+            ]),
             invoice: { status: { not: 'VOID' } },
           },
         });
@@ -321,14 +509,43 @@ export class BillingPaymentService {
           throw new BadRequestException(
             'The source invoice has no outstanding balance',
           );
-        const description = `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${source.invoiceNumber ?? source.id}`;
+        const suggested = this.interestSuggestion(source.sentAt);
+        if (
+          options.addInterest !== undefined &&
+          typeof options.addInterest !== 'boolean'
+        )
+          throw new BadRequestException('addInterest must be boolean');
+        const rate = options.addInterest
+          ? (options.interestRate ?? suggested.rate)
+          : 0;
+        if (
+          typeof rate !== 'number' ||
+          !Number.isFinite(rate) ||
+          rate < 0 ||
+          rate > 100 ||
+          new Prisma.Decimal(rate).decimalPlaces() > 2
+        )
+          throw new BadRequestException(
+            'Interest rate must be between 0 and 100, with at most two decimals',
+          );
+        if (rate > 0 && !source.sentAt)
+          throw new BadRequestException(
+            'Interest requires a previously sent invoice',
+          );
+        const interest = balance.mul(rate).div(100).toDecimalPlaces(2);
+        const combined = balance.plus(interest);
+        const description =
+          `Previous Month Pending: Outstanding Invoice [${source.id}] ${source.invoiceNumber ?? source.id} - unpaid balance` +
+          (rate > 0
+            ? `; principal $${balance.toFixed(2)} + interest ${rate}% ($${interest.toFixed(2)})`
+            : '');
         const line = await tx.billingManualInvoiceLine.create({
           data: {
             invoiceId: target.id,
             description,
             quantity: 1,
-            unitPrice: balance,
-            amount: balance,
+            unitPrice: combined,
+            amount: combined,
             createdBy: user.userId,
             updatedBy: user.userId,
           },
@@ -336,8 +553,8 @@ export class BillingPaymentService {
         await tx.billingInvoice.update({
           where: { id: target.id },
           data: {
-            subtotal: { increment: balance },
-            total: { increment: balance },
+            subtotal: { increment: combined },
+            total: { increment: combined },
             updatedBy: user.userId,
           },
         });
@@ -356,11 +573,19 @@ export class BillingPaymentService {
               sourceInvoiceId: source.id,
               targetInvoiceId: target.id,
               manualLineId: line.id,
-              amount: balance.toFixed(2),
+              amount: combined.toFixed(2),
+              principal: balance.toFixed(2),
+              interestRate: rate,
+              interestAmount: interest.toFixed(2),
+              daysSinceSent: suggested.days,
             },
           },
         });
-        return { lineId: line.id, amount: balance.toFixed(2) };
+        return {
+          lineId: line.id,
+          amount: combined.toFixed(2),
+          interestAmount: interest.toFixed(2),
+        };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     );

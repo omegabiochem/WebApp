@@ -80,11 +80,11 @@ function displayPreviousMonthCharge(value: unknown): string {
     .trim();
 
   const oldOutstanding =
-    /^Outstanding Invoice \[[^\]]+\]\s+(INV-[A-Za-z0-9-]+)\s*-\s*unpaid balance$/i.exec(
+    /^Outstanding Invoice \[[^\]]+\]\s+(INV-[A-Za-z0-9-]+)\s*-\s*unpaid balance(.*)$/i.exec(
       description,
     );
   if (oldOutstanding) {
-    return `Previous Month Outstanding Balance – Invoice ${oldOutstanding[1]}`;
+    return `Previous Month Outstanding Balance – Invoice ${oldOutstanding[1]}${oldOutstanding[2] ?? ''}`;
   }
 
   return description || 'Previous-month pending charge';
@@ -2443,13 +2443,46 @@ export class BillingPdfService {
       }
     }
 
+    const completedPayments = (invoice.manualLines ?? []).filter((line: any) =>
+      String(line.description ?? '').startsWith('Completed Payment: '),
+    );
+    if (invoice.invoiceKind === 'REPORT' && completedPayments.length) {
+      for (const line of completedPayments) {
+        if (y < BOTTOM + 65) {
+          page = pdf.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
+          y = PAGE_HEIGHT - TOP;
+        }
+        const green = rgb(0.08, 0.45, 0.18);
+        page.drawText(
+          this.truncate(
+            String(line.description).replace(
+              /^Completed Payment: \[([^\]]+)\]\s*/,
+              'Completed payment: ',
+            ),
+            75,
+          ),
+          { x: LEFT + 8, y: y - 12, size: 8, font: bold, color: green },
+        );
+        this.drawRight(
+          page,
+          `-${this.money(Math.abs(Number(line.amount)))}`,
+          PAGE_WIDTH - RIGHT - 8,
+          y - 12,
+          8,
+          bold,
+          { color: green },
+        );
+        y -= 22;
+      }
+    }
+
     /* =====================================================
 
        TOTALS
 
     ===================================================== */
 
-    if (y < BOTTOM + 170) {
+    if (y < BOTTOM + 190) {
       page = pdf.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
 
       // Continuation pages intentionally omit the full invoice header.
@@ -2593,6 +2626,30 @@ export class BillingPdfService {
        * simply explains the difference between department totals
        * and the final invoice TOTAL.
        */
+      if (completedPayments.length) {
+        const green = rgb(0.08, 0.45, 0.18);
+        const paid = completedPayments.reduce(
+          (sum: number, line: any) => sum + Number(line.amount),
+          0,
+        );
+        page.drawText('Completed Payments', {
+          x: labelX,
+          y,
+          size: 9,
+          font: bold,
+          color: green,
+        });
+        this.drawRight(
+          page,
+          `-${this.money(Math.abs(paid))}`,
+          amountRight,
+          y,
+          9,
+          bold,
+          { color: green },
+        );
+        y -= 17;
+      }
       if (adjustment !== 0) {
         page.drawText('Adjustment', {
           x: labelX,

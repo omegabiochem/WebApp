@@ -681,12 +681,18 @@ export class BillingController {
   addOutstandingPrevious(
     @Req() req: Request,
     @Param('id') id: string,
-    @Body() body: { sourceInvoiceId: string },
+    @Body()
+    body: {
+      sourceInvoiceId: string;
+      addInterest?: boolean;
+      interestRate?: number;
+    },
   ) {
     return this.payments.carryForward(
       (req as any).user,
       id,
       body?.sourceInvoiceId,
+      { addInterest: body?.addInterest, interestRate: body?.interestRate },
     );
   }
 
@@ -878,6 +884,11 @@ export class BillingController {
   ========================================================= */
 
   // PAYMENT SETTLEMENT (independent of invoice lifecycle status)
+  @Post('invoices/:id/completed-payments')
+  applyCompletedPayments(@Req() req: Request, @Param('id') id: string) {
+    return this.payments.applyCompletedPayments((req as any).user, id);
+  }
+
   @Get('invoices/:id/payments')
   getInvoicePayments(@Req() req: Request, @Param('id') id: string) {
     return this.payments.getSummary((req as any).user, id);
