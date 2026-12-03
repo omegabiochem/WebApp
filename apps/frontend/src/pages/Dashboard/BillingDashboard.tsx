@@ -56,6 +56,25 @@ type BillingViewedReport = {
   clientCode?: string | null;
   [key: string]: any;
 };
+type InvoiceEmailType = "ORIGINAL" | "PENDING_PAYMENT";
+
+function invoiceEmailDefaults(number: string, emailType: InvoiceEmailType) {
+  return {
+    emailType,
+    subject: `${emailType === "PENDING_PAYMENT" ? "Pending Payment - " : ""}Invoice ${number} - Omega BioChem Lab`,
+    messageBody:
+      emailType === "PENDING_PAYMENT"
+        ? `Please find attached the updated invoice reflecting your outstanding payment balance and applicable interest charges, if any.
+
+Kindly arrange payment of the outstanding balance at your earliest convenience.
+
+If you have any questions regarding this invoice, please contact Omega BioChem Lab.`
+        : `Please find attached invoice ${number} for your records.
+
+If you have any questions regarding this invoice, please contact Omega BioChem Lab.`,
+  };
+}
+
 type BillingActionDialog =
   | {
       kind: "OVERRIDE";
@@ -69,6 +88,9 @@ type BillingActionDialog =
   | { kind: "REVISE" }
   | {
       kind: "SEND";
+      emailType: InvoiceEmailType;
+      subject: string;
+      messageBody: string;
       toEmail: string;
       ccEmails?: string[];
       sendPdf: boolean;
@@ -4029,6 +4051,13 @@ export default function BillingDashboard() {
 
     setActionDialog({
       kind: "SEND",
+      ...invoiceEmailDefaults(
+        invoiceDetail.invoiceNumber || "Invoice",
+        invoiceDetail.revisionOfInvoiceId ||
+          Number(invoiceDetail.revisionNumber ?? 0) > 0
+          ? "PENDING_PAYMENT"
+          : "ORIGINAL",
+      ),
       toEmail: invoiceDetail.billingEmail ?? "",
       sendPdf: true,
       sendExcel: true,
@@ -4083,6 +4112,9 @@ export default function BillingDashboard() {
           body: JSON.stringify({
             toEmails,
             ccEmails: ccEmails.filter((email) => !toEmails.includes(email)),
+            emailType: actionDialog.emailType,
+            subject: actionDialog.subject.trim(),
+            messageBody: actionDialog.messageBody.trim(),
             resend: isResend,
           }),
         },
@@ -11591,6 +11623,78 @@ export default function BillingDashboard() {
                     </div>
                   </div>
 
+                  <label className="block text-sm font-medium">
+                    Email type
+                    <select
+                      className="mt-1 block h-10 w-full rounded-lg border border-slate-300 px-3"
+                      value={actionDialog.emailType}
+                      disabled={!!working}
+                      onChange={(e) => {
+                        const next = e.target.value as InvoiceEmailType;
+                        if (next === actionDialog.emailType) return;
+                        const defaults = invoiceEmailDefaults(
+                          invoiceDetail.invoiceNumber || "Invoice",
+                          actionDialog.emailType,
+                        );
+                        if (
+                          (actionDialog.subject !== defaults.subject ||
+                            actionDialog.messageBody !==
+                              defaults.messageBody) &&
+                          !window.confirm(
+                            "Switch template and replace your edited subject and message?",
+                          )
+                        )
+                          return;
+                        setActionDialog({
+                          ...actionDialog,
+                          ...invoiceEmailDefaults(
+                            invoiceDetail.invoiceNumber || "Invoice",
+                            next,
+                          ),
+                        });
+                      }}
+                    >
+                      <option value="ORIGINAL">Original Invoice</option>
+                      <option value="PENDING_PAYMENT">
+                        Pending Payment Invoice
+                      </option>
+                    </select>
+                  </label>
+                  <label className="block text-sm font-medium">
+                    Subject
+                    <input
+                      className="mt-1 block h-10 w-full rounded-lg border border-slate-300 px-3"
+                      maxLength={200}
+                      value={actionDialog.subject}
+                      disabled={!!working}
+                      onChange={(e) =>
+                        setActionDialog({
+                          ...actionDialog,
+                          subject: e.target.value,
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="block text-sm font-medium">
+                    Message
+                    <textarea
+                      className="mt-1 block w-full rounded-lg border border-slate-300 p-3 text-sm"
+                      rows={7}
+                      maxLength={5000}
+                      value={actionDialog.messageBody}
+                      disabled={!!working}
+                      onChange={(e) =>
+                        setActionDialog({
+                          ...actionDialog,
+                          messageBody: e.target.value,
+                        })
+                      }
+                    />
+                    <span className="text-xs text-slate-500">
+                      Payment amounts and interest details are not automatically
+                      included in the email body.
+                    </span>
+                  </label>
                   <div className="rounded-lg border border-slate-200 p-3">
                     <div className="mb-2 text-xs font-semibold text-slate-600">
                       Attachment formats

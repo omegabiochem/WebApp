@@ -7,9 +7,14 @@ import {
   MaxLength,
   ArrayMaxSize,
   ArrayNotEmpty,
+  IsIn,
 } from 'class-validator';
 
 export class SendInvoiceDto {
+  @IsOptional()
+  @IsIn(['ORIGINAL', 'PENDING_PAYMENT'])
+  emailType?: 'ORIGINAL' | 'PENDING_PAYMENT';
+
   @IsOptional()
   @IsEmail()
   toEmail?: string;
