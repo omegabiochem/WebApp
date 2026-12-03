@@ -517,7 +517,7 @@ export class BillingPaymentService {
   ) {
     const end = this.monthIndex(month);
     const start = due ? this.monthIndex(this.monthKey(due)) : end;
-    const count = Math.max(0, end - start);
+    const count = due ? end - start : -1;
     if (count > 120)
       throw new BadRequestException('Interest period exceeds 120 months');
     let running = balance;
@@ -525,13 +525,13 @@ export class BillingPaymentService {
       [];
     for (
       let i = Math.max(
-        1,
-        lastBilledMonth ? this.monthIndex(lastBilledMonth) - start + 1 : 1,
+        0,
+        lastBilledMonth ? this.monthIndex(lastBilledMonth) - start + 1 : 0,
       );
       i <= count;
       i++
     ) {
-      const rate = i === 1 ? 2 : 3;
+      const rate = i === 0 ? 2 : 3;
       const amount = running.mul(rate).div(100).toDecimalPlaces(2);
       running = running.plus(amount);
       const index = start + i;
@@ -683,10 +683,18 @@ export class BillingPaymentService {
       Prisma.Decimal.max(0, balance),
       lastBilledMonth,
     );
-    // A real external carry-forward must be reconciled, not silently bypassed.
-    const external = await tx.billingManualInvoiceLine.findFirst({
+    // Match all source versions, and exclude all destinations belonging to
+    // this same revision family (including draft versions).
+    const versions = await tx.billingInvoice.findMany({
       where: {
-        OR: family.flatMap((v) => [
+        clientCode: target.clientCode,
+        OR: [{ id: root }, { revisionOfInvoiceId: root }],
+      },
+      select: { id: true, invoiceNumber: true },
+    });
+    const externalRows = await tx.billingManualInvoiceLine.findMany({
+      where: {
+        OR: versions.flatMap((v) => [
           {
             description: {
               startsWith: `Previous Month Pending: Outstanding Invoice [${v.id}]`,
@@ -696,19 +704,36 @@ export class BillingPaymentService {
             description: `Previous Month Pending: Previous Month Outstanding Balance – Invoice ${v.invoiceNumber ?? v.id}`,
           },
         ]),
-        invoiceId: { notIn: [...family.map((v) => v.id), target.id] },
+        invoiceId: { notIn: versions.map((v) => v.id) },
         invoice: { status: { not: 'VOID' } },
       },
+      select: {
+        id: true,
+        description: true,
+        amount: true,
+        invoiceId: true,
+        invoice: { select: { invoiceNumber: true, status: true } },
+      },
+      orderBy: { createdAt: 'asc' },
     });
-    const blocker = external
-      ? 'Balance already carried to another invoice; reconcile that invoice first.'
-      : hasDraftInterest
-        ? 'Interest lines differ from the sent invoice. Remove newly added draft interest before recalculating.'
-        : !target.total.eq(balance)
-          ? 'Apply all completed payments and reconcile the draft total before adding interest.'
-          : balance.lte(0)
-            ? 'No outstanding balance remains.'
-            : null;
+    const carryForwardConflicts = externalRows.map((row) => ({
+      lineId: row.id,
+      invoiceId: row.invoiceId,
+      invoiceNumber: row.invoice.invoiceNumber ?? row.invoiceId,
+      status: row.invoice.status,
+      amount: row.amount.toFixed(2),
+      description: row.description,
+    }));
+    const blocker =
+      carryForwardConflicts.length > 0
+        ? 'A carry-forward line exists on another invoice. Review the destination below before applying interest.'
+        : hasDraftInterest
+          ? 'Interest lines differ from the sent invoice. Remove newly added draft interest before recalculating.'
+          : !target.total.eq(balance)
+            ? 'Apply all completed payments and reconcile the draft total before adding interest.'
+            : balance.lte(0)
+              ? 'No outstanding balance remains.'
+              : null;
     return {
       target,
       source,
@@ -719,6 +744,7 @@ export class BillingPaymentService {
       lastBilledMonth,
       suggestion,
       blocker,
+      carryForwardConflicts,
     };
   }
 
@@ -736,6 +762,7 @@ export class BillingPaymentService {
       rows: c.suggestion.breakdown,
       automatic: c.automatic,
       blocker: c.blocker,
+      carryForwardConflicts: c.carryForwardConflicts,
       lastBilledMonth: c.lastBilledMonth ?? null,
     };
   }
@@ -1301,10 +1328,10 @@ export class BillingPaymentService {
           rate > 0 &&
           (!source.sentAt ||
             !due ||
-            this.monthIndex(month) <= this.monthIndex(this.monthKey(due)))
+            this.monthIndex(month) < this.monthIndex(this.monthKey(due)))
         )
           throw new BadRequestException(
-            'Interest requires a previously sent invoice and a month after its original due month',
+            'Interest requires a previously sent invoice and a month on or after its original due month',
           );
         const interest = !options.addInterest
           ? new Prisma.Decimal(0)
