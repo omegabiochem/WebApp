@@ -1,7 +1,3 @@
-# fly.toml app configuration file generated for omega-lims on 2025-10-07T15:41:10-04:00
-#
-# See https://fly.io/docs/reference/configuration/ for information about how to use this file.
-#
 
 app = 'omega-lims-training'
 primary_region = 'ewr'
@@ -17,17 +13,6 @@ primary_region = 'ewr'
   min_machines_running = 1
   processes = ['app']
 
-[[vm]]
-  memory = '1gb'
-  cpu_kind = 'shared'
-  cpus = 1
-
-
-[[mounts]]
-  source = "uploads"
-  destination = "/data/uploads"
-
-
   [[http_service.checks]]
     interval = "15s"
     timeout = "5s"
@@ -35,12 +20,14 @@ primary_region = 'ewr'
     method = "GET"
     path = "/health"
 
+[[vm]]
+  memory = '1gb'
+  cpu_kind = 'shared'
+  cpus = 1
 
-    [deploy]
-# temporarily point DATABASE_URL at DIRECT_URL only during migrate/seed
+[[mounts]]
+  source = "uploads"
+  destination = "/data/uploads"
 
-
-
-
-
-
+[deploy]
+  release_command = "sh -c 'DATABASE_URL=$DIRECT_URL npx prisma migrate deploy && npx prisma db seed'"
