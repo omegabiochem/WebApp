@@ -780,6 +780,7 @@ ${description}
   }
 
   async sendInvoiceEmail(args: {
+    emailType?: 'ORIGINAL' | 'PENDING_PAYMENT';
     to: string;
     cc?: string[];
     subject: string;
@@ -863,7 +864,7 @@ ${description}
                   font-weight:600;
                 "
               >
-                Billing Invoice
+                ${args.emailType === 'PENDING_PAYMENT' ? 'Pending Payment Invoice' : 'Billing Invoice'}
               </div>
             </td>
           </tr>
@@ -879,7 +880,7 @@ ${description}
               "
             >
               <p style="margin:0 0 14px 0;">
-                Please find your invoice attached.
+                ${args.emailType === 'PENDING_PAYMENT' ? 'Please find your updated invoice attached.' : 'Please find your invoice attached.'}
               </p>
 
               <table
@@ -924,7 +925,7 @@ ${description}
                   font-size:12px;
                 "
               >
-                The official invoice PDF and Excel copy are attached to this email.
+                ${args.attachment && args.excelAttachment ? 'The official invoice PDF and Excel copy are attached to this email.' : args.attachment ? 'The official invoice PDF is attached to this email.' : 'The official invoice Excel copy is attached to this email.'}
               </p>
             </td>
           </tr>
@@ -990,6 +991,7 @@ ${description}
         clientCode: String(args.clientCode),
 
         emailType: 'billing-invoice',
+        invoiceTemplate: args.emailType ?? 'ORIGINAL',
       },
 
       Headers: [
