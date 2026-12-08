@@ -2204,7 +2204,7 @@ export default function ChemistryMixSubmissionForm({
                 ? "CHEMISTRY SUBMISSION FORM"
                 : "CHEMISTRY REPORT"}
             </div>
-            <div className="text-right text-[12px] font-bold font-medium">
+            <div className="text-right text-[12px] font-bold">
               {!isTemplateMode && reportNumber ? <> {reportNumber}</> : null}
             </div>
           </div>
