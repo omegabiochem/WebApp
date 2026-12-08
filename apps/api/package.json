@@ -20,7 +20,10 @@
     "db:staging:deploy": "dotenv -e .env.staging -- npx prisma migrate deploy && npx prisma db seed",
     "db:production:deploy": "dotenv -e .env.production -- npx prisma migrate deploy && npx prisma db seed",
     "start:staging": "dotenv -e .env.staging -- nest start --watch",
-    "backfill:report-number-assigned": "ts-node scripts/backfill-report-number-assigned.ts"
+    "backfill:report-number-assigned": "ts-node scripts/backfill-report-number-assigned.ts",
+    "db:training:status": "dotenv -o -e .env.training -- prisma migrate status",
+    "db:training:deploy": "dotenv -o -e .env.training -- prisma migrate deploy",
+    "db:training:seed": "dotenv -o -e .env.training -- node prisma/seed.training.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.987.0",
