@@ -419,6 +419,13 @@ const PrintStyles = () => (
       .letterhead { margin-top: 0 !important; margin-bottom: 4px !important; }
       .print-footer { break-inside: avoid; page-break-inside: avoid; margin-top: 6px !important; }
 
+      .sheet .input-editable {
+        min-width: 0 !important;
+        max-width: 100% !important;
+        background: transparent !important;
+        box-shadow: none !important;
+      }
+
       .tight-row { line-height: 1.1 !important; }
       .device-spec-table { break-inside: avoid; page-break-inside: avoid; }
 
@@ -874,23 +881,23 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
             {/* CLIENT / DATE SENT */}
             <div className="grid grid-cols-[67%_33%] border-b border-black text-[12px] leading-snug">
               <div
-                className={`px-2 border-r border-black flex items-center gap-1 relative ${dashClass("client")}`}
+                className={`min-w-0 px-2 border-r border-black flex items-center gap-1 relative ${dashClass("client")}`}
               >
                 <div className="whitespace-nowrap font-medium">CLIENT:</div>
 
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={report?.client || ""}
                   readOnly
                   disabled
                 />
               </div>
               <div
-                className={`px-2 flex items-center gap-1 relative ${dashClass("dateSent")}`}
+                className={`min-w-0 px-2 flex items-center gap-1 relative ${dashClass("dateSent")}`}
               >
                 <div className="whitespace-nowrap font-medium">DATE SENT:</div>
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={formatDateForInput(report?.dateSent) || ""}
                   readOnly
                   disabled
@@ -901,39 +908,39 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
             {/* TYPE OF TEST / SAMPLE TYPE / FORMULA # */}
             <div className="grid grid-cols-[33%_33%_34%] border-b border-black text-[12px] leading-snug">
               <div
-                className={`px-2 border-r border-black flex items-center gap-1 relative ${dashClass("typeOfTest")}`}
+                className={`min-w-0 px-2 border-r border-black flex items-center gap-1 relative ${dashClass("typeOfTest")}`}
               >
                 <div className="font-medium whitespace-nowrap">
                   TYPE OF TEST:
                 </div>
 
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={report?.typeOfTest || ""}
                   readOnly
                   disabled
                 />
               </div>
               <div
-                className={`px-2 border-r border-black flex items-center gap-1 relative ${dashClass("sampleType")}`}
+                className={`min-w-0 px-2 border-r border-black flex items-center gap-1 relative ${dashClass("sampleType")}`}
               >
                 <div className="font-medium whitespace-nowrap">
                   SAMPLE TYPE:
                 </div>
 
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={report?.sampleType || ""}
                   readOnly
                   disabled
                 />
               </div>
               <div
-                className={`px-2 flex items-center gap-1 relative ${dashClass("formulaNo")}`}
+                className={`min-w-0 px-2 flex items-center gap-1 relative ${dashClass("formulaNo")}`}
               >
                 <div className="font-medium whitespace-nowrap">FORMULA #:</div>
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={report?.formulaNo || ""}
                   readOnly
                   disabled
@@ -943,12 +950,12 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
 
             {/* DESCRIPTION (full row) */}
             <div
-              className={`border-b border-black flex items-center gap-2 px-2 text-[12px] leading-snug relative ${dashClass("description")}`}
+              className={`border-b border-black min-w-0 flex items-center gap-2 px-2 text-[12px] leading-snug relative ${dashClass("description")}`}
             >
               <div className="w-28 font-medium">DESCRIPTION:</div>
 
               <input
-                className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                 value={report?.description || ""}
                 readOnly
                 disabled
@@ -958,24 +965,24 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
             {/* LOT # / MANUFACTURE DATE */}
             <div className="grid grid-cols-[55%_45%] border-b border-black text-[12px] leading-snug">
               <div
-                className={`px-2 border-r border-black flex items-center gap-1 relative ${dashClass("lotNo")}`}
+                className={`min-w-0 px-2 border-r border-black flex items-center gap-1 relative ${dashClass("lotNo")}`}
               >
                 <div className="font-medium whitespace-nowrap">LOT #:</div>
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={report?.lotNo || ""}
                   readOnly
                   disabled
                 />
               </div>
               <div
-                className={`px-2 flex items-center gap-1 relative ${dashClass("manufactureDate")}`}
+                className={`min-w-0 px-2 flex items-center gap-1 relative ${dashClass("manufactureDate")}`}
               >
                 <div className="font-medium whitespace-nowrap">
                   MANUFACTURE DATE:
                 </div>
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={formatDateForInput(report?.manufactureDate) || ""}
                   readOnly
                   disabled
@@ -987,26 +994,26 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
 
             <div className="grid grid-cols-[55%_45%] border-b border-black text-[12px] leading-snug">
               <div
-                className={`px-2 border-r border-black flex items-center gap-1 relative ${dashClass("testSopNo")}`}
+                className={`min-w-0 px-2 border-r border-black flex items-center gap-1 relative ${dashClass("testSopNo")}`}
               >
                 <div className="font-medium whitespace-nowrap">
                   TEST SOP # :
                 </div>
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={blankIfForm(report?.testSopNo)}
                   readOnly
                   disabled
                 />
               </div>
               <div
-                className={`px-2 flex items-center gap-1 relative ${dashClass("dateTested")}`}
+                className={`min-w-0 px-2 flex items-center gap-1 relative ${dashClass("dateTested")}`}
               >
                 <div className="font-medium whitespace-nowrap">
                   DATE TESTED:
                 </div>
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={blankIfForm(formatDateForInput(report?.dateTested))}
                   readOnly
                   disabled
@@ -1018,22 +1025,22 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
 
             <div className="grid grid-cols-[45%_55%] border-b border-black text-[12px] leading-snug">
               <div
-                className={`px-2 border-r border-black flex items-center gap-1 relative ${dashClass("preliminaryResults")}`}
+                className={`min-w-0 px-2 border-r border-black flex items-center gap-1 relative ${dashClass("preliminaryResults")}`}
               >
                 <div className="font-medium">PRELIMINARY RESULTS:</div>
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={blankIfForm(report?.preliminaryResults)}
                   readOnly
                   disabled
                 />
               </div>
               <div
-                className={`px-2 flex items-center gap-1 relative ${dashClass("preliminaryResultsDate")}`}
+                className={`min-w-0 px-2 flex items-center gap-1 relative ${dashClass("preliminaryResultsDate")}`}
               >
                 <div className="font-medium">PRELIMINARY RESULTS DATE:</div>
                 <input
-                  className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                  className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                   value={
                     blankIfForm(
                       formatDateForInput(report?.preliminaryResultsDate),
@@ -1054,7 +1061,7 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
                 DATE COMPLETED:
               </div>
               <input
-                className="flex-1 input-editable py-[2px] text-[12px] leading-snug"
+                className="flex-1 min-w-0 max-w-full print:bg-transparent input-editable py-[2px] text-[12px] leading-snug"
                 value={blankIfForm(formatDateForInput(report?.dateCompleted))}
                 readOnly
                 disabled
@@ -1246,8 +1253,8 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
           {/* Pathogen screening */}
           <div className="border border-black">
             <div className="grid grid-cols-[25%_55%_20%] text-center font-semibold border-b border-black">
-              <div className="p-2 border-r">ORGANISM</div>
-              <div className="p-2 border-r">RESULT</div>
+              <div className="p-2 border-r border-black">ORGANISM</div>
+              <div className="p-2 border-r border-black">RESULT</div>
               <div className="p-2">SPECIFICATION</div>
             </div>
             {(report?.pathogens || pathogenDefaults).map((p: any) => (
@@ -1256,7 +1263,7 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
                 className="grid grid-cols-[25%_55%_20%] border-b border-black text-[11px]"
               >
                 <div
-                  className={`py-[2px] px-2 border-r flex gap-2 items-center text-center relative ${dashClass(`pathogens:${p.key}:checked`)}`}
+                  className={`py-[2px] px-2 border-r border-black flex gap-2 items-center text-center relative ${dashClass(`pathogens:${p.key}:checked`)}`}
                 >
                   {/* Organism checkbox */}
                   <input
@@ -1269,7 +1276,7 @@ export default function MicroMixReportFormView(props: MicroReportFormProps) {
                   <span>{p.label}</span>
                 </div>
                 <div
-                  className={`py-[2px] px-2 border-r text-[11px] relative ${dashClass(`pathogens:${p.key}:result`)}`}
+                  className={`py-[2px] px-2 border-r border-black text-[11px] relative ${dashClass(`pathogens:${p.key}:result`)}`}
                 >
                   <div className="grid grid-cols-[auto_auto_1fr] items-center gap-x-4">
                     <label className="inline-flex items-center gap-2 whitespace-nowrap">

@@ -100,11 +100,21 @@
 }
 
 /* index.css */
-@media print {
+/* @media print { */
   /* keep inputs nice */
+  /* .input-editable {
+    border: none !important;
+    outline: none !important; */
+  /* } */
+
+  @media print {
   .input-editable {
     border: none !important;
     outline: none !important;
+    box-shadow: none !important;
+    background: transparent !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
   }
 
   /* DON'T blindly hide everything here.

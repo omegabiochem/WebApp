@@ -2716,7 +2716,7 @@ export default function MicroMixWaterReportForm({
                 ? "MICRO WATER SUBMISSION FORM"
                 : "MICRO WATER REPORT"}
             </div>
-            <div className="text-right text-[12px] font-bold font-medium">
+            <div className="text-right text-[12px] font-bold ">
               {!isTemplateMode && reportNumber ? <> {reportNumber}</> : null}
             </div>
           </div>
