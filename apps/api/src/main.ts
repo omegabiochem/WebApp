@@ -20,6 +20,7 @@ async function bootstrap() {
       'https://omegabiochemlab.com',
       'https://backup.omegabiochemlab.com',
       'https://training.omegabiochemlab.com',
+      'https://testing.omegabiochemlab.com',
       // 'https://omega-lims.fly.dev',
       // 'https://omega-lims-staging.fly.dev',
     ],
