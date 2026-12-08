@@ -23,7 +23,10 @@
     "backfill:report-number-assigned": "ts-node scripts/backfill-report-number-assigned.ts",
     "db:training:status": "dotenv -o -e .env.training -- prisma migrate status",
     "db:training:deploy": "dotenv -o -e .env.training -- prisma migrate deploy",
-    "db:training:seed": "dotenv -o -e .env.training -- node prisma/seed.training.cjs"
+    "db:training:seed": "dotenv -o -e .env.training -- node prisma/seed.training.cjs",
+    "db:testing:status": "dotenv -o -e .env.testing -- prisma migrate status",
+"db:testing:deploy": "dotenv -o -e .env.testing -- prisma migrate deploy",
+"db:testing:seed": "dotenv -o -e .env.testing -- node prisma/seed.testing.cjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.987.0",
