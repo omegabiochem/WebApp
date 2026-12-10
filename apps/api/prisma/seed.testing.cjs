@@ -17,7 +17,7 @@ const parsedUrl = new URL(databaseUrl);
 
 const expectedHost = 'ep-shiny-hall-adlka7rq.c-2.us-east-1.aws.neon.tech';
 
-const expectedDatabase = '/neondb';
+const expectedDatabase = '/neondb_testing';
 
 if (
   parsedUrl.hostname !== expectedHost ||
