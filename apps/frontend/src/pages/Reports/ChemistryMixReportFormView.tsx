@@ -455,6 +455,44 @@ const PrintStyles = () => (
   `}</style>
 );
 
+// Reinforce only existing structural lines, without changing box dimensions.
+const PrintBorderStyles = () => (
+  <style>{`
+    @media print {
+      .chemistry-print-lines,
+      .chemistry-print-lines div.border-r.border-black,
+      .chemistry-print-lines div.border-b.border-black {
+        position: relative;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      .chemistry-print-lines::before,
+      .chemistry-print-lines div.border-r.border-black::before,
+      .chemistry-print-lines div.border-b.border-black:not([class~="last:border-b-0"]:last-child)::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        z-index: 2;
+        border: 0 solid #000;
+        box-sizing: border-box;
+      }
+      .chemistry-print-lines::before {
+        inset: -1px;
+        border-width: 1.5px;
+      }
+      .chemistry-print-lines div.border-r.border-black::before {
+        right: -1px;
+        border-right-width: 1.5px;
+      }
+      .chemistry-print-lines div.border-b.border-black:not([class~="last:border-b-0"]:last-child)::before {
+        bottom: -1px;
+        border-bottom-width: 1.5px;
+      }
+    }
+  `}</style>
+);
+
 const ClampStyles = () => (
   <style>{`
     :root { --row-h: 17.45px; } /* adjust if needed */
@@ -557,7 +595,7 @@ export default function ChemistryMixReportFormView(
 
   const isBulk = isBulkPrint === true;
 
- const qrValue = getReportQrUrl("CHEMISTRY_MIX", report?.id);
+  const qrValue = getReportQrUrl("CHEMISTRY_MIX", report?.id);
 
   // const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [qrSvg, setQrSvg] = useState<string>("");
@@ -704,6 +742,7 @@ export default function ChemistryMixReportFormView(
     >
       {/* only inject styles when NOT bulk-printing from dashboard */}
       {!isBulk && <PrintStyles />}
+      <PrintBorderStyles />
       {!isBulk && <BlurStyles />}
       {!isBulk && <ClampStyles />}
       {!isBulk && <DashStyles />}
@@ -816,7 +855,7 @@ export default function ChemistryMixReportFormView(
           </div>
 
           {/* CLIENT / DATE SENT */}
-          <div className="w-full border border-black text-[12px]">
+          <div className="chemistry-print-lines w-full border border-black text-[12px]">
             <div className="grid grid-cols-[67%_33%] border-b border-black">
               <div
                 className={`px-2 border-r border-black flex items-center gap-1 relative ${dashClass("client")}`}
@@ -1185,7 +1224,7 @@ export default function ChemistryMixReportFormView(
 
           {/* ---- ACTIVE TO BE TESTED TABLE ---- */}
           {/* ---- ACTIVE TO BE TESTED TABLE ---- */}
-          <div className="actives-reserve mt-7 border border-black text-[11px] ">
+          <div className="chemistry-print-lines actives-reserve mt-7 border border-black text-[11px] ">
             <div className="actives-row grid grid-cols-[25%_15%_13%_20%_12%_15%] font-bold text-center border-b border-black">
               <div className="p-0.5 border-r border-black h-full flex items-center justify-center">
                 ACTIVE TO BE TESTED

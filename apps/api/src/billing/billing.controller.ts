@@ -672,21 +672,64 @@ export class BillingController {
 
   ========================================================= */
 
+  @Get('invoices/:id/revision-interest')
+  previewRevisionInterest(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Query('month') month?: string,
+    @Query('dueDateOverride') dueDateOverride?: string,
+  ) {
+    return this.payments.previewRevisionInterest(
+      (req as any).user,
+      id,
+      month,
+      dueDateOverride,
+    );
+  }
+
+  @Post('invoices/:id/revision-interest')
+  addRevisionInterest(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Body() body: Parameters<BillingPaymentService['addRevisionInterest']>[2],
+  ) {
+    return this.payments.addRevisionInterest((req as any).user, id, body);
+  }
+
   @Get('invoices/:id/outstanding-previous')
-  getOutstandingPrevious(@Req() req: Request, @Param('id') id: string) {
-    return this.payments.previousOutstanding((req as any).user, id);
+  getOutstandingPrevious(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Query('interestMonth') interestMonth?: string,
+  ) {
+    return this.payments.previousOutstanding(
+      (req as any).user,
+      id,
+      interestMonth,
+    );
   }
 
   @Post('invoices/:id/outstanding-previous')
   addOutstandingPrevious(
     @Req() req: Request,
     @Param('id') id: string,
-    @Body() body: { sourceInvoiceId: string },
+    @Body()
+    body: {
+      sourceInvoiceId: string;
+      addInterest?: boolean;
+      interestRate?: number;
+      interestMonth?: string;
+    },
   ) {
     return this.payments.carryForward(
       (req as any).user,
       id,
       body?.sourceInvoiceId,
+      {
+        addInterest: body?.addInterest,
+        interestRate: body?.interestRate,
+        interestMonth: body?.interestMonth,
+      },
     );
   }
 
@@ -878,6 +921,11 @@ export class BillingController {
   ========================================================= */
 
   // PAYMENT SETTLEMENT (independent of invoice lifecycle status)
+  @Post('invoices/:id/completed-payments')
+  applyCompletedPayments(@Req() req: Request, @Param('id') id: string) {
+    return this.payments.applyCompletedPayments((req as any).user, id);
+  }
+
   @Get('invoices/:id/payments')
   getInvoicePayments(@Req() req: Request, @Param('id') id: string) {
     return this.payments.getSummary((req as any).user, id);
@@ -897,6 +945,16 @@ export class BillingController {
     },
   ) {
     return this.payments.record((req as any).user, id, body);
+  }
+
+  @Patch('invoices/:id/payments/:paymentId')
+  updateInvoicePayment(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body() body: Parameters<BillingPaymentService['updatePayment']>[3],
+  ) {
+    return this.payments.updatePayment((req as any).user, id, paymentId, body);
   }
 
   @Post('invoices/:id/payments/:paymentId/reverse')

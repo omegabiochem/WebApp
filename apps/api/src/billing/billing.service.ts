@@ -20,6 +20,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import { getRequestContext } from '../common/request-context';
 
 import { BillingPricingService } from './billing-pricing.service';
+import { activeCarryForwardRows } from './billing-payment.service';
 import { GenerateInvoicesDto } from './dto/generate-invoices.dto';
 import { UpdateInvoiceLineDto } from './dto/update-invoice-line.dto';
 import { UpdateInvoiceDraftDto } from './dto/update-invoice-draft.dto';
@@ -4877,6 +4878,15 @@ export class BillingService {
       }
 
       const storedDescription = String(existing.description ?? '');
+      if (
+        /^Previous Month Pending:\s*(?:Outstanding Invoice \[|Previous Month Outstanding Balance|Interest on outstanding )/i.test(
+          storedDescription,
+        )
+      ) {
+        throw new BadRequestException(
+          'Remove and re-add the outstanding balance to change interest',
+        );
+      }
       const isPreviousMonthReportLine =
         invoice.invoiceKind === 'REPORT' &&
         storedDescription.startsWith(PREVIOUS_MONTH_MANUAL_PREFIX);
@@ -5036,12 +5046,63 @@ export class BillingService {
         const storedDescription = String(existing.description ?? '');
         const allowedReportManualLine =
           storedDescription.startsWith(PREVIOUS_MONTH_MANUAL_PREFIX) ||
-          storedDescription.startsWith(CUSTOM_CHARGE_PREFIX);
+          storedDescription.startsWith(CUSTOM_CHARGE_PREFIX) ||
+          storedDescription.startsWith('Completed Payment: ');
 
         if (!allowedReportManualLine) {
           throw new BadRequestException(
             'Only previous-month manual charges or custom charges can be removed from a report invoice',
           );
+        }
+      }
+
+      if (invoice.revisionOfInvoiceId) {
+        const interestPrefix =
+          'Previous Month Pending: Interest on outstanding ';
+        const latestSent = await tx.billingInvoice.findFirst({
+          where: {
+            status: 'SENT',
+            OR: [
+              { id: invoice.revisionOfInvoiceId },
+              { revisionOfInvoiceId: invoice.revisionOfInvoiceId },
+            ],
+          },
+          orderBy: { revisionNumber: 'desc' },
+          include: { manualLines: true },
+        });
+        const inherited =
+          latestSent?.manualLines.filter((line) =>
+            line.description.startsWith(interestPrefix),
+          ) ?? [];
+        if (
+          existing.description.startsWith(interestPrefix) &&
+          inherited.some(
+            (line) =>
+              line.description === existing.description &&
+              line.amount.eq(existing.amount),
+          )
+        ) {
+          throw new BadRequestException(
+            'Previously sent interest cannot be removed here. Only newly added draft interest can be removed.',
+          );
+        }
+        if (existing.description.startsWith('Completed Payment: ')) {
+          const draftInterest = await tx.billingManualInvoiceLine.findMany({
+            where: { invoiceId, description: { startsWith: interestPrefix } },
+          });
+          if (
+            draftInterest.some(
+              (line) =>
+                !inherited.some(
+                  (old) =>
+                    old.description === line.description &&
+                    old.amount.eq(line.amount),
+                ),
+            )
+          )
+            throw new BadRequestException(
+              'Remove newly added interest before changing completed payment deductions.',
+            );
         }
       }
 
@@ -5508,6 +5569,142 @@ export class BillingService {
         throw new BadRequestException('Invoice total cannot be negative');
       }
 
+      // A source revision cannot be issued while its debt remains on another invoice.
+      if (invoice.revisionOfInvoiceId) {
+        const root = invoice.revisionOfInvoiceId;
+        const versions = await tx.billingInvoice.findMany({
+          where: { OR: [{ id: root }, { revisionOfInvoiceId: root }] },
+          select: { id: true, invoiceNumber: true },
+        });
+        if ((await activeCarryForwardRows(tx, versions)).length) {
+          throw new BadRequestException(
+            'Outstanding balance is still carried to another invoice. Send the corrected destination revision before confirming this source revision.',
+          );
+        }
+      }
+
+      // Revalidate the basis of newly added interest if other draft charges changed.
+      if (invoice.revisionOfInvoiceId) {
+        const prefix = 'Previous Month Pending: Interest on outstanding ';
+        const family = await tx.billingInvoice.findMany({
+          where: {
+            status: 'SENT',
+            OR: [
+              { id: invoice.revisionOfInvoiceId },
+              { revisionOfInvoiceId: invoice.revisionOfInvoiceId },
+            ],
+          },
+          include: {
+            manualLines: true,
+            payments: { where: { reversedAt: null } },
+          },
+          orderBy: { revisionNumber: 'desc' },
+        });
+        const source = family[0];
+        const existingInterest =
+          source?.manualLines.filter((line) =>
+            line.description.startsWith(prefix),
+          ) ?? [];
+        const draftInterest = invoice.manualLines.filter((line) =>
+          line.description.startsWith(prefix),
+        );
+        const newInterest = draftInterest.filter(
+          (line) =>
+            !existingInterest.some(
+              (old) =>
+                old.description === line.description &&
+                old.amount.eq(line.amount),
+            ),
+        );
+        if (newInterest.length) {
+          if (!source)
+            throw new BadRequestException('Original sent invoice is missing');
+          const represented = new Set(
+            invoice.manualLines.flatMap((line) => {
+              const match = /^Completed Payment: \[([^\]]+)\]/.exec(
+                line.description,
+              );
+              return match ? [match[1]] : [];
+            }),
+          );
+          const unapplied = family
+            .flatMap((v) => v.payments)
+            .filter((payment) => !represented.has(payment.id))
+            .reduce(
+              (sum, payment) => sum.plus(payment.amount),
+              new Prisma.Decimal(0),
+            );
+          if (unapplied.gt(0))
+            throw new BadRequestException(
+              'Apply all completed payments before confirming this revision.',
+            );
+          const newInterestTotal = newInterest.reduce(
+            (sum, line) => sum.plus(line.amount),
+            new Prisma.Decimal(0),
+          );
+          const currentBase = total.minus(newInterestTotal);
+          const audits = await tx.auditTrail.findMany({
+            where: {
+              entity: 'BILLING_INVOICE',
+              entityId: invoice.id,
+              action: 'REVISION_INTEREST_ADDED',
+            },
+            select: { changes: true },
+            orderBy: { createdAt: 'desc' },
+          });
+          for (const line of newInterest) {
+            const record = audits
+              .map((a) => a.changes)
+              .find(
+                (value) =>
+                  value &&
+                  typeof value === 'object' &&
+                  !Array.isArray(value) &&
+                  value.manualLineId === line.id,
+              );
+            if (
+              record &&
+              typeof record === 'object' &&
+              !Array.isArray(record) &&
+              record.dueDateOverridden === true
+            ) {
+              const rootInvoice = family.find(
+                (v) => v.id === invoice.revisionOfInvoiceId,
+              );
+              const originalDue =
+                rootInvoice?.dueDate ??
+                (rootInvoice?.sentAt
+                  ? new Date(rootInvoice.sentAt.getTime() + 30 * 86400000)
+                  : null);
+              if (
+                !originalDue ||
+                record.originalDueDate !== originalDue.toISOString() ||
+                typeof record.effectiveDueDate !== 'string' ||
+                !/^\d{4}-\d{2}-\d{2}$/.test(record.effectiveDueDate) ||
+                typeof record.reason !== 'string' ||
+                !record.reason.trim()
+              ) {
+                throw new BadRequestException(
+                  'Due date override approval is missing or the original due date changed. Remove and recalculate interest.',
+                );
+              }
+            }
+            const savedBase =
+              record && typeof record === 'object' && !Array.isArray(record)
+                ? record.balance
+                : null;
+            if (
+              typeof savedBase !== 'string' ||
+              !currentBase.eq(new Prisma.Decimal(savedBase))
+            ) {
+              throw new BadRequestException(
+                'The revised outstanding balance changed or its interest basis is missing. Remove and recalculate draft interest before confirming.',
+              );
+            }
+          }
+        }
+      }
+
       /*
        * NUMBERING RULE
        * -----------------------------------------------------
@@ -5894,6 +6091,20 @@ export class BillingService {
             'Original invoice could not be resolved for revision',
           );
         }
+
+        const familyVersions = await tx.billingInvoice.findMany({
+          where: {
+            OR: [{ id: rootInvoiceId }, { revisionOfInvoiceId: rootInvoiceId }],
+          },
+          select: { id: true, invoiceNumber: true },
+        });
+        const carried = await activeCarryForwardRows(tx, familyVersions, {
+          allowDraftPreparation: true,
+        });
+        if (carried.length)
+          throw new BadRequestException(
+            'This outstanding balance has already been carried to another invoice. Resolve that carry-forward before creating a revision.',
+          );
 
         const existingRevisions = await tx.billingInvoice.findMany({
           where: {
@@ -6822,7 +7033,10 @@ export class BillingService {
     });
     const usedEmailMap = new Map<string, string>();
     const addUsedEmail = (value: unknown) => {
-      if (Array.isArray(value)) { value.forEach(addUsedEmail); return; }
+      if (Array.isArray(value)) {
+        value.forEach(addUsedEmail);
+        return;
+      }
       if (typeof value !== 'string') return;
       for (const part of value.split(/[;,\n]+/)) {
         const email = part.trim();

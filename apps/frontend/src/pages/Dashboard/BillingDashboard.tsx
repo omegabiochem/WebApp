@@ -56,6 +56,25 @@ type BillingViewedReport = {
   clientCode?: string | null;
   [key: string]: any;
 };
+type InvoiceEmailType = "ORIGINAL" | "PENDING_PAYMENT";
+
+function invoiceEmailDefaults(number: string, emailType: InvoiceEmailType) {
+  return {
+    emailType,
+    subject: `${emailType === "PENDING_PAYMENT" ? "Pending Payment - " : ""}Invoice ${number} - Omega BioChem Lab`,
+    messageBody:
+      emailType === "PENDING_PAYMENT"
+        ? `Please find attached the updated invoice reflecting your outstanding payment balance and applicable interest charges, if any.
+
+Kindly arrange payment of the outstanding balance at your earliest convenience.
+
+If you have any questions regarding this invoice, please contact Omega BioChem Lab.`
+        : `Please find attached invoice ${number} for your records.
+
+If you have any questions regarding this invoice, please contact Omega BioChem Lab.`,
+  };
+}
+
 type BillingActionDialog =
   | {
       kind: "OVERRIDE";
@@ -69,6 +88,9 @@ type BillingActionDialog =
   | { kind: "REVISE" }
   | {
       kind: "SEND";
+      emailType: InvoiceEmailType;
+      subject: string;
+      messageBody: string;
       toEmail: string;
       ccEmails?: string[];
       sendPdf: boolean;
@@ -308,7 +330,16 @@ type InvoiceRevisionHistoryRow = {
   createdAt: string;
 };
 
+type InvoiceBalanceVersion = {
+  invoiceId: string;
+  invoiceNumber: string;
+  status: BillingInvoiceStatus;
+  total: string;
+  balance: string;
+};
 type InvoicePaymentSummary = {
+  issuedBalance?: InvoiceBalanceVersion | null;
+  projectedBalance?: InvoiceBalanceVersion | null;
   invoiceId: string;
   total: string;
   paid: string;
@@ -578,16 +609,16 @@ function previousMonthChargeDisplay(description: string | null | undefined) {
     .replace(/^Previous Month Pending:\s*/i, "")
     .trim();
   const legacy =
-    /^Outstanding Invoice \[[^\]]+\]\s*(INV-[A-Z0-9-]+)\s*-\s*unpaid balance$/i.exec(
+    /^Outstanding Invoice \[[^\]]+\]\s*(INV-[A-Z0-9-]+)\s*-\s*unpaid balance(.*)$/i.exec(
       text,
     );
   if (legacy)
-    return `Previous Month Outstanding Balance – Invoice ${legacy[1]}`;
+    return `Previous Month Outstanding Balance – Invoice ${legacy[1]}${legacy[2] ?? ""}`;
   return text;
 }
 
 function isOutstandingCarryForward(description: string | null | undefined) {
-  return /^Previous Month Pending:\s*(?:Outstanding Invoice \[[^\]]+\]|Previous Month Outstanding Balance\s*[–-]\s*Invoice)/i.test(
+  return /^Previous Month Pending:\s*(?:Outstanding Invoice \[[^\]]+\]|Previous Month Outstanding Balance\s*[–-]\s*Invoice|Interest on outstanding )/i.test(
     String(description ?? ""),
   );
 }
@@ -1877,6 +1908,7 @@ export default function BillingDashboard() {
   const [paymentSummary, setPaymentSummary] =
     useState<InvoicePaymentSummary | null>(null);
   const [paymentLoading, setPaymentLoading] = useState(false);
+  const [editingPaymentId, setEditingPaymentId] = useState<string | null>(null);
   const [paymentAmount, setPaymentAmount] = useState("");
   const [paymentDate, setPaymentDate] = useState(todayDateInput());
   const [paymentMethod, setPaymentMethod] = useState("ACH");
@@ -1886,6 +1918,52 @@ export default function BillingDashboard() {
     null,
   );
 
+  const [revisionInterestMonth, setRevisionInterestMonth] = useState(
+    todayDateInput().slice(0, 7),
+  );
+  const [revisionInterestPreview, setRevisionInterestPreview] =
+    useState<null | {
+      invoiceId: string;
+      sourceInvoiceNumber: string;
+      dueDate: string;
+      effectiveDueDate?: string | null;
+      month: string;
+      balance: string;
+      issuedBalance?: string;
+      rows: Array<{ month: string; rate: number; amount: string }>;
+      automatic: boolean;
+      blocker: string | null;
+      pendingDestinationSend?: boolean;
+      carryForwardConflicts?: Array<{
+        lineId: string;
+        invoiceId: string;
+        invoiceNumber: string;
+        status: BillingInvoiceStatus;
+        amount: string;
+        description: string;
+        openRevision?: {
+          id: string;
+          invoiceNumber: string;
+          status: BillingInvoiceStatus;
+        } | null;
+        paymentReview?: boolean;
+      }>;
+      lastBilledMonth: string | null;
+    }>(null);
+  const [revisionInterestSelected, setRevisionInterestSelected] = useState<
+    string[]
+  >([]);
+  const [revisionInterestOverrides, setRevisionInterestOverrides] = useState<
+    Record<string, string>
+  >({});
+  const [revisionInterestBase, setRevisionInterestBase] = useState<
+    string | null
+  >(null);
+  const [revisionInterestDueOverride, setRevisionInterestDueOverride] =
+    useState<string | null>(null);
+  const [revisionInterestReason, setRevisionInterestReason] = useState("");
+  const [revisionInterestError, setRevisionInterestError] = useState("");
+
   const [priorOutstanding, setPriorOutstanding] = useState<
     Array<{
       invoiceId: string;
@@ -1893,8 +1971,19 @@ export default function BillingDashboard() {
       total: string;
       paid: string;
       balance: string;
+      sameFamily: boolean;
+      interestMonth: string;
+      originalDueDate: string | null;
+      automaticInterestAllowed: boolean;
+      suggestedInterestRate: number;
+      suggestedInterestAmount: string;
+      interestBreakdown: Array<{ month: string; rate: number; amount: string }>;
     }>
   >([]);
+  const [priorInterestMonth, setPriorInterestMonth] = useState("");
+  const [priorInterest, setPriorInterest] = useState<
+    Record<string, { enabled: boolean; rate: string }>
+  >({});
   const [showPriorOutstanding, setShowPriorOutstanding] = useState(false);
   const [loadingPriorOutstanding, setLoadingPriorOutstanding] = useState(false);
 
@@ -3094,6 +3183,46 @@ export default function BillingDashboard() {
     invoiceDetail?.clientCode,
   ]);
 
+  async function applyCompletedPayments() {
+    if (!invoiceDetail || !isManager) return;
+    setWorking("APPLY_COMPLETED_PAYMENTS");
+    try {
+      await api(`/billing/invoices/${invoiceDetail.id}/completed-payments`, {
+        method: "POST",
+      });
+      const updated = await api<InvoiceDetail>(
+        `/billing/invoices/${invoiceDetail.id}`,
+      );
+      setInvoiceDetail(updated);
+      await refreshAll();
+      toast.success("Completed payments added");
+    } catch (error: any) {
+      toast.error(extractMessage(error));
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  async function removeCompletedPayment(lineId: string) {
+    if (!invoiceDetail || !isManager) return;
+    setWorking("REMOVE_COMPLETED_PAYMENT");
+    try {
+      const updated = await api<InvoiceDetail>(
+        `/billing/invoices/${invoiceDetail.id}/manual-lines/${lineId}`,
+        { method: "DELETE" },
+      );
+      setInvoiceDetail(updated);
+      await refreshAll();
+      toast.success(
+        "Payment deduction removed; original payment record retained",
+      );
+    } catch (error: any) {
+      toast.error(extractMessage(error));
+    } finally {
+      setWorking(null);
+    }
+  }
+
   async function fetchPaymentSummary(id: string) {
     setPaymentLoading(true);
     try {
@@ -3110,6 +3239,24 @@ export default function BillingDashboard() {
     }
   }
 
+  function cancelPaymentEdit() {
+    setEditingPaymentId(null);
+    setPaymentAmount("");
+    setPaymentDate(todayDateInput());
+    setPaymentMethod("ACH");
+    setPaymentReference("");
+    setPaymentNotes("");
+  }
+
+  function editPayment(payment: InvoicePaymentSummary["payments"][number]) {
+    setEditingPaymentId(payment.id);
+    setPaymentAmount(payment.amount);
+    setPaymentDate(payment.paidAt.slice(0, 10));
+    setPaymentMethod(payment.method);
+    setPaymentReference(payment.reference ?? "");
+    setPaymentNotes(payment.notes ?? "");
+  }
+
   async function recordPayment() {
     if (!invoiceDetail || !isManager) return;
     const amount = Number(paymentAmount);
@@ -3117,29 +3264,40 @@ export default function BillingDashboard() {
       !Number.isFinite(amount) ||
       amount <= 0 ||
       Math.abs(Math.round(amount * 100) - amount * 100) > 0.000001 ||
-      amount > Number(paymentSummary?.balance ?? 0)
+      amount >
+        Number(paymentSummary?.balance ?? 0) +
+          Number(
+            paymentSummary?.payments.find((p) => p.id === editingPaymentId)
+              ?.amount ?? 0,
+          )
     ) {
       toast.error(
         "Enter a valid payment amount not exceeding the outstanding balance.",
       );
       return;
     }
+    const reason = editingPaymentId
+      ? window.prompt("Reason for editing this payment (required):")
+      : null;
+    if (editingPaymentId && !reason?.trim()) return;
     setWorking("RECORD_PAYMENT");
     try {
-      await api(`/billing/invoices/${invoiceDetail.id}/payments`, {
-        method: "POST",
-        body: JSON.stringify({
-          amount: paymentAmount,
-          paidAt: `${paymentDate}T12:00:00`,
-          method: paymentMethod,
-          reference: paymentReference,
-          notes: paymentNotes,
-        }),
-      });
-      toast.success("Payment recorded");
-      setPaymentAmount("");
-      setPaymentReference("");
-      setPaymentNotes("");
+      await api(
+        `/billing/invoices/${invoiceDetail.id}/payments${editingPaymentId ? `/${editingPaymentId}` : ""}`,
+        {
+          method: editingPaymentId ? "PATCH" : "POST",
+          body: JSON.stringify({
+            amount: paymentAmount,
+            paidAt: `${paymentDate}T12:00:00`,
+            method: paymentMethod,
+            reference: paymentReference,
+            notes: paymentNotes,
+            ...(editingPaymentId ? { reason: reason?.trim() } : {}),
+          }),
+        },
+      );
+      toast.success(editingPaymentId ? "Payment updated" : "Payment recorded");
+      cancelPaymentEdit();
       await fetchPaymentSummary(invoiceDetail.id);
     } catch (error: any) {
       toast.error(extractMessage(error));
@@ -3151,7 +3309,7 @@ export default function BillingDashboard() {
   async function reversePayment(paymentId: string) {
     if (!invoiceDetail || !isManager) return;
     const reason = window.prompt(
-      "Reason for reversing this payment (required):",
+      "Reason for deleting (reversing) this payment (required). The original record will remain in history:",
     );
     if (!reason?.trim()) return;
     setReversingPaymentId(paymentId);
@@ -3163,7 +3321,10 @@ export default function BillingDashboard() {
           body: JSON.stringify({ reason: reason.trim() }),
         },
       );
-      toast.success("Payment reversed");
+      toast.success(
+        "Payment deleted from active balance; audit history retained",
+      );
+      if (editingPaymentId === paymentId) cancelPaymentEdit();
       await fetchPaymentSummary(invoiceDetail.id);
     } catch (error: any) {
       toast.error(extractMessage(error));
@@ -3172,7 +3333,97 @@ export default function BillingDashboard() {
     }
   }
 
-  async function loadPriorOutstanding(id: string) {
+  async function loadRevisionInterest(
+    id: string,
+    month: string,
+    dueOverride = revisionInterestDueOverride,
+  ) {
+    setWorking("PREVIEW_REVISION_INTEREST");
+    setRevisionInterestPreview(null);
+    setRevisionInterestError("");
+    setRevisionInterestOverrides({});
+    setRevisionInterestBase(null);
+    setRevisionInterestReason("");
+    try {
+      const result = await api<NonNullable<typeof revisionInterestPreview>>(
+        `/billing/invoices/${id}/revision-interest?month=${encodeURIComponent(month)}${dueOverride !== null ? `&dueDateOverride=${encodeURIComponent(dueOverride)}` : ""}`,
+      );
+      setRevisionInterestPreview(result);
+      setRevisionInterestSelected(result.rows.map((r) => r.month));
+    } catch (error: any) {
+      setRevisionInterestError(extractMessage(error));
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  async function addRevisionInterest() {
+    if (
+      !invoiceDetail ||
+      !revisionInterestPreview ||
+      revisionInterestPreview.invoiceId !== invoiceDetail.id ||
+      revisionInterestPreview.month !== revisionInterestMonth ||
+      (revisionInterestPreview.effectiveDueDate ?? null) !==
+        revisionInterestDueOverride ||
+      !!revisionInterestPreview.blocker ||
+      !isManager
+    )
+      return;
+    setWorking("ADD_REVISION_INTEREST");
+    try {
+      await api(`/billing/invoices/${invoiceDetail.id}/revision-interest`, {
+        method: "POST",
+        body: JSON.stringify({
+          month: revisionInterestMonth,
+          months: revisionInterestSelected,
+          overrides: Object.fromEntries(
+            Object.entries(revisionInterestOverrides).filter(
+              ([m, v]) =>
+                revisionInterestSelected.includes(m) && v.trim() !== "",
+            ),
+          ),
+          reason: revisionInterestReason,
+          expectedBalance: revisionInterestPreview.balance,
+          ...(revisionInterestDueOverride !== null
+            ? { dueDateOverride: revisionInterestDueOverride }
+            : {}),
+          ...(revisionInterestBase !== null
+            ? { interestBase: revisionInterestBase }
+            : {}),
+        }),
+      });
+      setRevisionInterestPreview(null);
+      await reloadSelectedInvoice(invoiceDetail.id);
+      await refreshAll();
+      toast.success("Interest charges added");
+    } catch (error: any) {
+      toast.error(extractMessage(error));
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  async function removeRevisionInterest(lineId: string) {
+    if (!invoiceDetail || !isManager) return;
+    if (!window.confirm("Remove this interest charge from the draft?")) return;
+    setWorking("REMOVE_REVISION_INTEREST");
+    try {
+      await api(
+        `/billing/invoices/${invoiceDetail.id}/manual-lines/${lineId}`,
+        { method: "DELETE" },
+      );
+      setRevisionInterestPreview(null);
+      await reloadSelectedInvoice(invoiceDetail.id);
+      await refreshAll();
+      toast.success("Interest removed");
+    } catch (error: any) {
+      toast.error(extractMessage(error));
+    } finally {
+      setWorking(null);
+    }
+  }
+
+  async function loadPriorOutstanding(id: string, month = priorInterestMonth) {
     setLoadingPriorOutstanding(true);
     try {
       const data = await api<{
@@ -3182,9 +3433,23 @@ export default function BillingDashboard() {
           total: string;
           paid: string;
           balance: string;
+          sameFamily: boolean;
+          interestMonth: string;
+          originalDueDate: string | null;
+          automaticInterestAllowed: boolean;
+          suggestedInterestRate: number;
+          suggestedInterestAmount: string;
+          interestBreakdown: Array<{
+            month: string;
+            rate: number;
+            amount: string;
+          }>;
         }>;
-      }>(`/billing/invoices/${id}/outstanding-previous`);
+      }>(
+        `/billing/invoices/${id}/outstanding-previous${month ? `?interestMonth=${encodeURIComponent(month)}` : ""}`,
+      );
       setPriorOutstanding(data.items ?? []);
+      setPriorInterest({});
     } catch (error: any) {
       toast.error(extractMessage(error));
     } finally {
@@ -3198,7 +3463,17 @@ export default function BillingDashboard() {
     try {
       await api(`/billing/invoices/${invoiceDetail.id}/outstanding-previous`, {
         method: "POST",
-        body: JSON.stringify({ sourceInvoiceId }),
+        body: JSON.stringify({
+          sourceInvoiceId,
+          addInterest: priorInterest[sourceInvoiceId]?.enabled === true,
+          interestMonth: priorOutstanding.find(
+            (item) => item.invoiceId === sourceInvoiceId,
+          )?.interestMonth,
+          ...(priorInterest[sourceInvoiceId]?.enabled &&
+          priorInterest[sourceInvoiceId].rate.trim() !== ""
+            ? { interestRate: Number(priorInterest[sourceInvoiceId].rate) }
+            : {}),
+        }),
       });
       toast.success("Outstanding balance added to last month charges");
       await reloadSelectedInvoice(invoiceDetail.id);
@@ -3212,6 +3487,11 @@ export default function BillingDashboard() {
   }
 
   async function openInvoice(id: string) {
+    cancelPaymentEdit();
+    setRevisionInterestPreview(null);
+    setRevisionInterestError("");
+    setRevisionInterestMonth(todayDateInput().slice(0, 7));
+    setRevisionInterestDueOverride(null);
     setSelectedInvoiceId(id);
     setPaymentSummary(null);
     setDetailLoading(true);
@@ -3920,6 +4200,13 @@ export default function BillingDashboard() {
 
     setActionDialog({
       kind: "SEND",
+      ...invoiceEmailDefaults(
+        invoiceDetail.invoiceNumber || "Invoice",
+        invoiceDetail.revisionOfInvoiceId ||
+          Number(invoiceDetail.revisionNumber ?? 0) > 0
+          ? "PENDING_PAYMENT"
+          : "ORIGINAL",
+      ),
       toEmail: invoiceDetail.billingEmail ?? "",
       sendPdf: true,
       sendExcel: true,
@@ -3931,23 +4218,29 @@ export default function BillingDashboard() {
       return;
     }
 
-    const defaultEmail = invoiceDetail.billingEmail ?? "";
-    const toEmail = actionDialog.toEmail.trim();
-
-    if (!toEmail && !defaultEmail) {
-      toast.error("Recipient email is required");
-      return;
-    }
-
-    const ccEmails = (actionDialog.ccEmails ?? [])
-      .map((email) => email.trim())
-      .filter(Boolean);
+    const toEmails = Array.from(
+      new Set(
+        actionDialog.toEmail
+          .split(/[,;\n]+/)
+          .map((email) => email.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
+    const ccEmails = Array.from(
+      new Set(
+        (actionDialog.ccEmails ?? [])
+          .flatMap((value) => value.split(/[,;\n]+/))
+          .map((email) => email.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    );
     if (
-      [toEmail || defaultEmail, ...ccEmails].some(
+      !toEmails.length ||
+      [...toEmails, ...ccEmails].some(
         (email) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),
       )
     ) {
-      toast.error("Enter valid recipient and CC email addresses");
+      toast.error("Enter at least one valid To email and valid CC addresses");
       return;
     }
 
@@ -3966,11 +4259,11 @@ export default function BillingDashboard() {
         {
           method: "POST",
           body: JSON.stringify({
-            ...(toEmail ? { toEmail } : {}),
-            ccEmails: ccEmails.filter(
-              (email) =>
-                email.toLowerCase() !== (toEmail || defaultEmail).toLowerCase(),
-            ),
+            toEmails,
+            ccEmails: ccEmails.filter((email) => !toEmails.includes(email)),
+            emailType: actionDialog.emailType,
+            subject: actionDialog.subject.trim(),
+            messageBody: actionDialog.messageBody.trim(),
             resend: isResend,
           }),
         },
@@ -4546,6 +4839,9 @@ export default function BillingDashboard() {
       setInvoiceDetail(updated);
       setDraftAdjustment(updated.adjustmentAmount ?? "0.00");
       setDraftNotes(updated.notes ?? "");
+      setRevisionInterestPreview(null);
+      await fetchPaymentSummary(invoiceDetail.id);
+      await loadPriorOutstanding(invoiceDetail.id);
       await refreshAll();
       toast.success("Manual previous-month charge removed");
     } catch (error: any) {
@@ -5766,8 +6062,14 @@ export default function BillingDashboard() {
 
   const previousMonthManualLines = useMemo(
     () =>
-      (invoiceDetail?.manualLines ?? []).filter((line) =>
-        String(line.description ?? "").startsWith(PREVIOUS_MONTH_MANUAL_PREFIX),
+      (invoiceDetail?.manualLines ?? []).filter(
+        (line) =>
+          String(line.description ?? "").startsWith(
+            PREVIOUS_MONTH_MANUAL_PREFIX,
+          ) &&
+          !String(line.description).startsWith(
+            "Previous Month Pending: Interest on outstanding ",
+          ),
       ),
     [invoiceDetail?.manualLines],
   );
@@ -9265,10 +9567,17 @@ export default function BillingDashboard() {
                                         setShowLastMonthPicker(false);
                                         setShowManualLastMonthCharge(false);
                                         setShowCustomCharge(false);
-                                        if (next)
+                                        if (next) {
+                                          const month =
+                                            invoiceDetail.revisionOfInvoiceId
+                                              ? todayDateInput().slice(0, 7)
+                                              : "";
+                                          setPriorInterestMonth(month);
                                           void loadPriorOutstanding(
                                             invoiceDetail.id,
+                                            month,
                                           );
+                                        }
                                       }}
                                       disabled={!!working}
                                       className="inline-flex items-center gap-1.5 rounded-lg border border-orange-300 bg-white px-3 py-2 text-xs font-semibold text-orange-900 hover:bg-orange-50 disabled:opacity-50"
@@ -9317,10 +9626,9 @@ export default function BillingDashboard() {
                                       Outstanding invoices from earlier months
                                     </h4>
                                     <p className="mt-1 text-xs text-slate-500">
-                                      Select an unpaid invoice balance to add it
-                                      as a separate last-month line. This does
-                                      not automatically mark the original
-                                      invoice paid.
+                                      Select an unpaid balance from a different
+                                      invoice. Use the separate Interest Charges
+                                      section for this revision.
                                     </p>
                                     {loadingPriorOutstanding ? (
                                       <div className="mt-3">
@@ -9331,33 +9639,151 @@ export default function BillingDashboard() {
                                         No eligible outstanding invoices.
                                       </p>
                                     ) : (
-                                      priorOutstanding.map((item) => (
-                                        <div
-                                          key={item.invoiceId}
-                                          className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 p-3"
-                                        >
-                                          <div className="text-sm">
-                                            <b>{item.invoiceNumber}</b>
-                                            <div className="text-xs text-slate-600">
-                                              Total: {money(item.total)} · Paid:{" "}
-                                              {money(item.paid)} · Outstanding:{" "}
-                                              <b>{money(item.balance)}</b>
-                                            </div>
-                                          </div>
-                                          <Button
-                                            variant="secondary"
-                                            disabled={!!working}
-                                            onClick={() =>
-                                              void addPriorOutstanding(
-                                                item.invoiceId,
-                                              )
-                                            }
+                                      priorOutstanding.map((item) => {
+                                        const opt = priorInterest[
+                                          item.invoiceId
+                                        ] ?? { enabled: false, rate: "" };
+                                        const rate = Number(opt.rate);
+                                        const automatic =
+                                          opt.rate.trim() === "";
+                                        const valid = automatic
+                                          ? item.automaticInterestAllowed
+                                          : Number.isFinite(rate) &&
+                                            rate >= 0 &&
+                                            rate <= 100 &&
+                                            /^\d+(?:\.\d{1,2})?$/.test(
+                                              opt.rate,
+                                            );
+                                        const charge =
+                                          opt.enabled && valid
+                                            ? automatic
+                                              ? Number(
+                                                  item.suggestedInterestAmount,
+                                                )
+                                              : Math.round(
+                                                  Number(item.balance) * rate,
+                                                ) / 100
+                                            : 0;
+                                        return (
+                                          <div
+                                            key={item.invoiceId}
+                                            className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 p-3"
                                           >
-                                            <Plus className="h-4 w-4" /> Add{" "}
-                                            {money(item.balance)}
-                                          </Button>
-                                        </div>
-                                      ))
+                                            <div className="text-sm">
+                                              <b>{item.invoiceNumber}</b>
+                                              <div className="text-xs text-slate-600">
+                                                Total: {money(item.total)} ·
+                                                Paid: {money(item.paid)} ·
+                                                Outstanding:{" "}
+                                                <b>{money(item.balance)}</b>
+                                              </div>
+                                            </div>
+                                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                                              <label className="flex items-center gap-1">
+                                                <input
+                                                  type="checkbox"
+                                                  checked={opt.enabled}
+                                                  onChange={(e) =>
+                                                    setPriorInterest((p) => ({
+                                                      ...p,
+                                                      [item.invoiceId]: {
+                                                        ...opt,
+                                                        enabled:
+                                                          e.target.checked,
+                                                      },
+                                                    }))
+                                                  }
+                                                />{" "}
+                                                Add interest charge
+                                              </label>
+                                              <span>
+                                                Through {item.interestMonth} ·
+                                                Suggested interest:{" "}
+                                                {money(
+                                                  item.suggestedInterestAmount,
+                                                )}
+                                              </span>
+                                              {item.sameFamily && (
+                                                <span className="text-emerald-700">
+                                                  Principal already included —
+                                                  interest only
+                                                </span>
+                                              )}
+                                              {!item.automaticInterestAllowed && (
+                                                <span className="text-amber-700">
+                                                  Historical payment or interest
+                                                  review required; enter
+                                                  approved rate manually.
+                                                </span>
+                                              )}
+                                              {opt.enabled &&
+                                                automatic &&
+                                                item.automaticInterestAllowed && (
+                                                  <div className="w-full text-rose-700">
+                                                    {item.interestBreakdown.map(
+                                                      (row) => (
+                                                        <div key={row.month}>
+                                                          {row.month}:{" "}
+                                                          {row.rate}% —{" "}
+                                                          {money(row.amount)}
+                                                        </div>
+                                                      ),
+                                                    )}
+                                                  </div>
+                                                )}
+                                              {opt.enabled && (
+                                                <>
+                                                  <input
+                                                    aria-label="Interest rate percent override"
+                                                    placeholder="Auto"
+                                                    type="number"
+                                                    min="0"
+                                                    max="100"
+                                                    step="0.01"
+                                                    className="w-20 rounded border px-2 py-1"
+                                                    value={opt.rate}
+                                                    onChange={(e) =>
+                                                      setPriorInterest((p) => ({
+                                                        ...p,
+                                                        [item.invoiceId]: {
+                                                          ...opt,
+                                                          rate: e.target.value,
+                                                        },
+                                                      }))
+                                                    }
+                                                  />
+                                                  <span>%</span>
+                                                  <span className="text-rose-700">
+                                                    Interest: {money(charge)}
+                                                  </span>
+                                                </>
+                                              )}
+                                            </div>
+                                            <Button
+                                              variant="secondary"
+                                              disabled={
+                                                !!working ||
+                                                (opt.enabled && !valid) ||
+                                                (item.sameFamily &&
+                                                  (!opt.enabled || charge <= 0))
+                                              }
+                                              onClick={() =>
+                                                void addPriorOutstanding(
+                                                  item.invoiceId,
+                                                )
+                                              }
+                                            >
+                                              <Plus className="h-4 w-4" /> Add{" "}
+                                              {money(
+                                                (item.sameFamily
+                                                  ? 0
+                                                  : Number(item.balance)) +
+                                                  charge,
+                                              )}
+                                            </Button>
+                                          </div>
+                                        );
+                                      })
                                     )}
                                   </div>
                                 )}
@@ -10064,21 +10490,22 @@ export default function BillingDashboard() {
                                                 </span>
                                                 {invoiceDetail.status ===
                                                   "DRAFT" &&
-                                                  isManager &&
-                                                  !isCarriedOutstanding && (
+                                                  isManager && (
                                                     <>
-                                                      <button
-                                                        type="button"
-                                                        onClick={() =>
-                                                          startEditManualLastMonthPending(
-                                                            line,
-                                                          )
-                                                        }
-                                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-amber-300 bg-white text-amber-800 hover:bg-amber-100"
-                                                        title={`Edit ${visibleChargeName || "manual charge"}`}
-                                                      >
-                                                        <Pencil className="h-3.5 w-3.5" />
-                                                      </button>
+                                                      {!isCarriedOutstanding && (
+                                                        <button
+                                                          type="button"
+                                                          onClick={() =>
+                                                            startEditManualLastMonthPending(
+                                                              line,
+                                                            )
+                                                          }
+                                                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-amber-300 bg-white text-amber-800 hover:bg-amber-100"
+                                                          title={`Edit ${visibleChargeName || "manual charge"}`}
+                                                        >
+                                                          <Pencil className="h-3.5 w-3.5" />
+                                                        </button>
+                                                      )}
                                                       <button
                                                         type="button"
                                                         onClick={() =>
@@ -10205,6 +10632,555 @@ export default function BillingDashboard() {
                         </div>
                       ) : null}
 
+                      {(invoiceDetail.revisionNumber ?? 0) > 0 &&
+                        invoiceDetail.invoiceKind === "REPORT" && (
+                          <div className="rounded-xl border border-green-200 bg-green-50 p-4 space-y-2">
+                            <div className="font-semibold text-green-800">
+                              Completed Payments
+                            </div>
+                            {invoiceDetail.manualLines
+                              .filter((line) =>
+                                line.description.startsWith(
+                                  "Completed Payment: ",
+                                ),
+                              )
+                              .map((line) => (
+                                <div
+                                  key={line.id}
+                                  className="flex items-center justify-between gap-2 text-green-800 text-sm"
+                                >
+                                  <span>
+                                    {line.description.replace(
+                                      /^Completed Payment: \[([^\]]+)\]\s*/,
+                                      "",
+                                    )}
+                                  </span>
+                                  <span className="font-bold">
+                                    -{money(Math.abs(Number(line.amount)))}
+                                  </span>
+                                  {isManager &&
+                                    invoiceDetail.status === "DRAFT" && (
+                                      <button
+                                        type="button"
+                                        disabled={!!working}
+                                        onClick={() =>
+                                          removeCompletedPayment(line.id)
+                                        }
+                                        className="text-xs underline"
+                                      >
+                                        Remove deduction
+                                      </button>
+                                    )}
+                                </div>
+                              ))}
+                            {isManager && invoiceDetail.status === "DRAFT" && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={!!working}
+                                  onClick={applyCompletedPayments}
+                                  className="rounded-lg bg-green-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                                >
+                                  + Add Completed Payments
+                                </button>
+                                <p className="text-xs text-green-800">
+                                  Record received payments on the latest sent
+                                  invoice first. This adds all unapplied
+                                  payments as deductions.
+                                </p>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      {!!invoiceDetail.revisionOfInvoiceId &&
+                        invoiceDetail.invoiceKind === "REPORT" && (
+                          <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 space-y-3">
+                            <div className="font-semibold text-rose-800">
+                              Interest Charges
+                            </div>
+                            {invoiceDetail.manualLines
+                              .filter((l) =>
+                                l.description.startsWith(
+                                  "Previous Month Pending: Interest on outstanding ",
+                                ),
+                              )
+                              .map((line) => (
+                                <div
+                                  key={line.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 text-sm text-rose-800"
+                                >
+                                  <span>
+                                    {previousMonthChargeDisplay(
+                                      line.description,
+                                    )}
+                                  </span>
+                                  <b>{money(line.amount)}</b>
+                                  {isManager &&
+                                    invoiceDetail.status === "DRAFT" && (
+                                      <button
+                                        disabled={!!working}
+                                        type="button"
+                                        className="underline text-xs"
+                                        onClick={() =>
+                                          void removeRevisionInterest(line.id)
+                                        }
+                                      >
+                                        Remove / recalculate
+                                      </button>
+                                    )}
+                                </div>
+                              ))}
+                            {isManager && invoiceDetail.status === "DRAFT" && (
+                              <>
+                                <div className="flex flex-wrap items-center gap-2 text-sm">
+                                  <label>
+                                    Calculate through{" "}
+                                    <input
+                                      type="month"
+                                      className="rounded border px-2 py-1"
+                                      value={revisionInterestMonth}
+                                      max={todayDateInput().slice(0, 7)}
+                                      disabled={!!working}
+                                      onChange={(e) => {
+                                        setRevisionInterestMonth(
+                                          e.target.value,
+                                        );
+                                        setRevisionInterestPreview(null);
+                                        setRevisionInterestError("");
+                                      }}
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !!working ||
+                                      !revisionInterestMonth ||
+                                      (revisionInterestDueOverride !== null &&
+                                        (!revisionInterestDueOverride ||
+                                          revisionInterestDueOverride >
+                                            todayDateInput()))
+                                    }
+                                    className="rounded-lg bg-rose-700 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                                    onClick={() =>
+                                      void loadRevisionInterest(
+                                        invoiceDetail.id,
+                                        revisionInterestMonth,
+                                      )
+                                    }
+                                  >
+                                    + Add Interest Charges
+                                  </button>
+                                </div>
+                                <div className="space-y-2 text-sm">
+                                  <label className="flex items-center gap-2 font-medium text-rose-800">
+                                    <input
+                                      type="checkbox"
+                                      checked={
+                                        revisionInterestDueOverride !== null
+                                      }
+                                      disabled={!!working}
+                                      onChange={(e) => {
+                                        const next = e.target.checked
+                                          ? todayDateInput()
+                                          : null;
+                                        setRevisionInterestDueOverride(next);
+                                        void loadRevisionInterest(
+                                          invoiceDetail.id,
+                                          revisionInterestMonth,
+                                          next,
+                                        );
+                                      }}
+                                    />
+                                    Override Due Date
+                                  </label>
+                                  {revisionInterestDueOverride !== null && (
+                                    <label className="block text-xs">
+                                      Effective due date for interest
+                                      calculation
+                                      <input
+                                        type="date"
+                                        className="ml-2 rounded border px-2 py-1"
+                                        max={todayDateInput()}
+                                        disabled={!!working}
+                                        value={revisionInterestDueOverride}
+                                        onChange={(e) => {
+                                          const next = e.target.value;
+                                          setRevisionInterestDueOverride(next);
+                                          setRevisionInterestPreview(null);
+                                          if (next && next <= todayDateInput())
+                                            void loadRevisionInterest(
+                                              invoiceDetail.id,
+                                              revisionInterestMonth,
+                                              next,
+                                            );
+                                        }}
+                                      />
+                                      <span className="block text-amber-800">
+                                        Original due date is unchanged. Approval
+                                        reason required.
+                                      </span>
+                                    </label>
+                                  )}
+                                </div>
+                                {revisionInterestError && (
+                                  <p className="text-sm text-rose-800">
+                                    {revisionInterestError}
+                                  </p>
+                                )}
+                                {revisionInterestPreview?.invoiceId ===
+                                  invoiceDetail.id &&
+                                  (() => {
+                                    const preview = revisionInterestPreview;
+                                    const baseText =
+                                      revisionInterestBase ?? preview.balance;
+                                    const baseCents = Math.round(
+                                      Number(baseText) * 100,
+                                    );
+                                    const actualCents = Math.round(
+                                      Number(preview.balance) * 100,
+                                    );
+                                    const validBase =
+                                      /^\d+(?:\.\d{1,2})?$/.test(baseText) &&
+                                      Number.isSafeInteger(baseCents) &&
+                                      baseCents > 0 &&
+                                      baseCents <= actualCents;
+                                    const baseChanged =
+                                      baseCents !== actualCents;
+                                    let running = validBase ? baseCents : 0;
+                                    const rows = preview.rows.map((row) => {
+                                      const selected =
+                                        revisionInterestSelected.includes(
+                                          row.month,
+                                        );
+                                      const override =
+                                        revisionInterestOverrides[row.month];
+                                      const cents = override?.trim()
+                                        ? Math.round(Number(override) * 100)
+                                        : Math.round(
+                                            (running * row.rate) / 100,
+                                          );
+                                      if (selected) running += cents;
+                                      return { ...row, selected, cents };
+                                    });
+                                    const interest =
+                                      running - (validBase ? baseCents : 0);
+                                    return (
+                                      <div className="rounded-lg border border-rose-200 bg-white p-3 space-y-2 text-sm">
+                                        <div>
+                                          Source:{" "}
+                                          <b>{preview.sourceInvoiceNumber}</b> ·
+                                          Original due date:{" "}
+                                          {new Date(
+                                            preview.dueDate,
+                                          ).toLocaleDateString("en-US", {
+                                            timeZone: "America/New_York",
+                                          })}
+                                        </div>
+                                        {preview.effectiveDueDate && (
+                                          <div className="text-amber-800">
+                                            Effective due date:{" "}
+                                            {preview.effectiveDueDate}
+                                          </div>
+                                        )}
+                                        <div>
+                                          Revised outstanding balance:{" "}
+                                          <b>{money(preview.balance)}</b>
+                                          <button
+                                            type="button"
+                                            className="ml-2 text-rose-700 underline"
+                                            disabled={!!working}
+                                            onClick={() =>
+                                              setRevisionInterestBase(
+                                                preview.balance,
+                                              )
+                                            }
+                                          >
+                                            Edit calculation balance
+                                          </button>
+                                        </div>
+                                        {preview.issuedBalance != null &&
+                                          Number(preview.issuedBalance) !==
+                                            Number(preview.balance) && (
+                                            <p className="text-xs text-slate-600">
+                                              Previously issued outstanding:{" "}
+                                              {money(preview.issuedBalance)}.
+                                              Interest uses the revised balance;
+                                              review the historical basis and
+                                              enter an approval reason.
+                                            </p>
+                                          )}
+                                        {revisionInterestBase !== null && (
+                                          <div className="rounded border border-rose-200 p-2 space-y-1">
+                                            <label className="block text-xs font-medium">
+                                              Balance used for interest ($)
+                                              <input
+                                                type="number"
+                                                min="0.01"
+                                                max={preview.balance}
+                                                step="0.01"
+                                                className="block w-full rounded border px-2 py-1"
+                                                value={revisionInterestBase}
+                                                disabled={!!working}
+                                                onChange={(e) =>
+                                                  setRevisionInterestBase(
+                                                    e.target.value,
+                                                  )
+                                                }
+                                              />
+                                            </label>
+                                            <button
+                                              type="button"
+                                              className="text-xs underline"
+                                              disabled={!!working}
+                                              onClick={() =>
+                                                setRevisionInterestBase(null)
+                                              }
+                                            >
+                                              Reset to actual balance
+                                            </button>
+                                            <p className="text-xs text-slate-600">
+                                              Only interest is recalculated. The
+                                              actual unpaid principal is
+                                              unchanged. Approval reason
+                                              required for a changed balance.
+                                            </p>
+                                            {!validBase && (
+                                              <p className="text-xs text-rose-800">
+                                                Enter a positive amount no
+                                                greater than{" "}
+                                                {money(preview.balance)}, with
+                                                at most two decimal places.
+                                              </p>
+                                            )}
+                                          </div>
+                                        )}
+                                        {preview.pendingDestinationSend && (
+                                          <p className="rounded border border-amber-200 bg-amber-50 p-2 text-amber-900">
+                                            The carried charge was removed from
+                                            the destination revision. You may
+                                            apply interest to this draft now.
+                                            Send the corrected destination
+                                            revision before confirming this
+                                            invoice.
+                                          </p>
+                                        )}
+                                        {preview.blocker && (
+                                          <p className="text-rose-800 font-semibold">
+                                            {preview.blocker}
+                                          </p>
+                                        )}
+                                        {(
+                                          preview.carryForwardConflicts ?? []
+                                        ).map((conflict) => (
+                                          <div
+                                            key={conflict.lineId}
+                                            className="rounded-lg border border-rose-200 bg-rose-50 p-3 space-y-2"
+                                          >
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <span className="font-semibold">
+                                                {conflict.invoiceNumber}
+                                              </span>
+                                              <span
+                                                className={`rounded px-2 py-1 text-xs ${statusClass(conflict.status)}`}
+                                              >
+                                                {conflict.status}
+                                              </span>
+                                            </div>
+                                            <div>
+                                              Carried charge (including any
+                                              interest):{" "}
+                                              <b>{money(conflict.amount)}</b>
+                                            </div>
+                                            <div className="text-xs text-slate-600">
+                                              {previousMonthChargeDisplay(
+                                                conflict.description,
+                                              )}
+                                            </div>
+                                            <p className="text-xs text-rose-800">
+                                              {conflict.status === "DRAFT"
+                                                ? "If this import was unintended, open the destination and remove only the matching outstanding balance line. Then reopen this revision and recalculate interest."
+                                                : conflict.paymentReview
+                                                  ? "The destination has payments. Review their allocation with accounting before returning the balance; automatic reconciliation is blocked."
+                                                  : "Create or open a destination revision and remove the matching outstanding balance. Return here and recalculate interest. Send the destination revision before confirming this source invoice."}
+                                            </p>
+                                            <Button
+                                              variant="secondary"
+                                              disabled={!!working}
+                                              onClick={() =>
+                                                void openInvoice(
+                                                  conflict.invoiceId,
+                                                )
+                                              }
+                                            >
+                                              View destination invoice
+                                            </Button>
+                                            {conflict.openRevision && (
+                                              <div className="space-y-1 text-xs">
+                                                <p>
+                                                  Open revision:{" "}
+                                                  {
+                                                    conflict.openRevision
+                                                      .invoiceNumber
+                                                  }{" "}
+                                                  (
+                                                  {conflict.openRevision.status}
+                                                  ). Removing the matching
+                                                  charge allows draft interest
+                                                  preparation; final
+                                                  reconciliation requires
+                                                  sending the corrected
+                                                  revision.
+                                                </p>
+                                                <Button
+                                                  variant="secondary"
+                                                  disabled={!!working}
+                                                  onClick={() =>
+                                                    void openInvoice(
+                                                      conflict.openRevision!.id,
+                                                    )
+                                                  }
+                                                >
+                                                  View destination revision
+                                                </Button>
+                                              </div>
+                                            )}
+                                          </div>
+                                        ))}
+                                        {!preview.automatic && (
+                                          <p className="text-amber-800">
+                                            Payment dates or previous interest
+                                            require review. Suggestions use the
+                                            current unpaid balance, not a
+                                            reconstructed historical balance.
+                                            Confirm the amounts and enter an
+                                            approval reason.
+                                          </p>
+                                        )}
+                                        {!rows.length && (
+                                          <p>
+                                            No new interest months available.
+                                          </p>
+                                        )}
+                                        {rows.map((row) => (
+                                          <div
+                                            key={row.month}
+                                            className="flex flex-wrap gap-2 items-center"
+                                          >
+                                            <label className="flex gap-2 items-center">
+                                              <input
+                                                type="checkbox"
+                                                checked={row.selected}
+                                                onChange={(e) =>
+                                                  setRevisionInterestSelected(
+                                                    (prev) =>
+                                                      e.target.checked
+                                                        ? [...prev, row.month]
+                                                        : prev.filter(
+                                                            (m) =>
+                                                              m !== row.month,
+                                                          ),
+                                                  )
+                                                }
+                                              />
+                                              {billingMonthLabel(row.month)} ·{" "}
+                                              {row.rate}%
+                                            </label>
+                                            <b className="text-rose-800">
+                                              {money(row.cents / 100)}
+                                            </b>
+                                            <input
+                                              type="number"
+                                              min="0.01"
+                                              step="0.01"
+                                              placeholder="Override amount ($)"
+                                              aria-label={`Override ${row.month} interest amount`}
+                                              className="rounded border px-2 py-1 w-44"
+                                              value={
+                                                revisionInterestOverrides[
+                                                  row.month
+                                                ] ?? ""
+                                              }
+                                              disabled={
+                                                !row.selected || !!working
+                                              }
+                                              onChange={(e) =>
+                                                setRevisionInterestOverrides(
+                                                  (prev) => ({
+                                                    ...prev,
+                                                    [row.month]: e.target.value,
+                                                  }),
+                                                )
+                                              }
+                                            />
+                                          </div>
+                                        ))}
+                                        <label className="block text-xs">
+                                          Approval reason (required for balance
+                                          overrides, due date overrides, amount
+                                          overrides, skipped months or
+                                          historical review; skipped earlier
+                                          months are treated as waived)
+                                          <input
+                                            className="block w-full rounded border px-2 py-1"
+                                            value={revisionInterestReason}
+                                            onChange={(e) =>
+                                              setRevisionInterestReason(
+                                                e.target.value,
+                                              )
+                                            }
+                                          />
+                                        </label>
+                                        <div className="font-semibold text-rose-800">
+                                          Additional interest:{" "}
+                                          {money(interest / 100)} · Revised
+                                          total:{" "}
+                                          {money(
+                                            (actualCents + interest) / 100,
+                                          )}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          className="rounded bg-rose-700 px-3 py-2 text-white disabled:opacity-50"
+                                          disabled={
+                                            !!working ||
+                                            !!preview.blocker ||
+                                            !validBase ||
+                                            !revisionInterestSelected.length ||
+                                            !Number.isFinite(interest) ||
+                                            interest <= 0 ||
+                                            rows.some(
+                                              (r) =>
+                                                r.selected &&
+                                                (!Number.isFinite(r.cents) ||
+                                                  r.cents <= 0),
+                                            ) ||
+                                            (preview.effectiveDueDate ??
+                                              null) !==
+                                              revisionInterestDueOverride ||
+                                            ((!preview.automatic ||
+                                              baseChanged ||
+                                              rows.some(
+                                                (r) =>
+                                                  !r.selected ||
+                                                  !!revisionInterestOverrides[
+                                                    r.month
+                                                  ]?.trim(),
+                                              )) &&
+                                              !revisionInterestReason.trim())
+                                          }
+                                          onClick={() =>
+                                            void addRevisionInterest()
+                                          }
+                                        >
+                                          Apply selected interest
+                                        </button>
+                                      </div>
+                                    );
+                                  })()}
+                              </>
+                            )}
+                          </div>
+                        )}
                       {(invoiceDetail.revisionNumber ?? 0) > 0 && (
                         <div className="rounded-xl border border-violet-200 bg-violet-50 p-4">
                           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -10585,6 +11561,55 @@ export default function BillingDashboard() {
                           </div>
                         </div>
 
+                        {paymentSummary?.invoiceId === invoiceDetail.id &&
+                          (paymentSummary.projectedBalance ||
+                            (paymentSummary.issuedBalance &&
+                              paymentSummary.issuedBalance.invoiceId !==
+                                invoiceDetail.id)) && (
+                            <div className="mt-4 space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-sm">
+                              <h3 className="font-semibold">
+                                Outstanding balance — revision status
+                              </h3>
+                              {paymentSummary.issuedBalance && (
+                                <div className="flex justify-between gap-2">
+                                  <span>
+                                    Latest issued (
+                                    {paymentSummary.issuedBalance.invoiceNumber}
+                                    )
+                                  </span>
+                                  <b>
+                                    {money(
+                                      paymentSummary.issuedBalance.balance,
+                                    )}
+                                  </b>
+                                </div>
+                              )}
+                              {paymentSummary.projectedBalance && (
+                                <div className="flex justify-between gap-2 text-emerald-700">
+                                  <span>
+                                    Revised outstanding (
+                                    {
+                                      paymentSummary.projectedBalance
+                                        .invoiceNumber
+                                    }{" "}
+                                    · {paymentSummary.projectedBalance.status})
+                                  </span>
+                                  <b>
+                                    {money(
+                                      paymentSummary.projectedBalance.balance,
+                                    )}
+                                  </b>
+                                </div>
+                              )}
+                              {paymentSummary.projectedBalance && (
+                                <p className="text-xs text-slate-500">
+                                  Projected balance updates as the revision
+                                  changes. The issued balance remains effective
+                                  until the revision is sent.
+                                </p>
+                              )}
+                            </div>
+                          )}
                         {(invoiceDetail.status === "CONFIRMED" ||
                           invoiceDetail.status === "SENT") && (
                           <div className="mt-5 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
@@ -10628,10 +11653,13 @@ export default function BillingDashboard() {
                             </div>
                             {isManager &&
                               paymentSummary &&
-                              Number(paymentSummary.balance) > 0 && (
+                              (Number(paymentSummary.balance) > 0 ||
+                                editingPaymentId) && (
                                 <div className="space-y-2 rounded-lg bg-slate-50 p-3">
                                   <div className="text-xs font-semibold">
-                                    Record a payment
+                                    {editingPaymentId
+                                      ? "Edit payment"
+                                      : "Record a payment"}
                                   </div>
                                   <div className="grid gap-2 sm:grid-cols-3">
                                     <label className="text-xs">
@@ -10640,7 +11668,14 @@ export default function BillingDashboard() {
                                         type="number"
                                         min="0.01"
                                         step="0.01"
-                                        max={paymentSummary.balance}
+                                        max={
+                                          Number(paymentSummary.balance) +
+                                          Number(
+                                            paymentSummary.payments.find(
+                                              (p) => p.id === editingPaymentId,
+                                            )?.amount ?? 0,
+                                          )
+                                        }
                                         value={paymentAmount}
                                         onChange={(e) =>
                                           setPaymentAmount(e.target.value)
@@ -10709,10 +11744,21 @@ export default function BillingDashboard() {
                                   >
                                     {working === "RECORD_PAYMENT" ? (
                                       <Spinner />
+                                    ) : editingPaymentId ? (
+                                      "Save Payment Changes"
                                     ) : (
                                       "Record Payment"
                                     )}
                                   </Button>
+                                  {editingPaymentId && (
+                                    <Button
+                                      variant="secondary"
+                                      onClick={cancelPaymentEdit}
+                                      disabled={working === "RECORD_PAYMENT"}
+                                    >
+                                      Cancel Edit
+                                    </Button>
+                                  )}
                                 </div>
                               )}
                             {!!paymentSummary?.payments.length && (
@@ -10749,17 +11795,30 @@ export default function BillingDashboard() {
                                       )}
                                     </div>
                                     {isManager && !payment.reversedAt && (
-                                      <Button
-                                        variant="secondary"
-                                        onClick={() =>
-                                          reversePayment(payment.id)
-                                        }
-                                        disabled={
-                                          reversingPaymentId === payment.id
-                                        }
-                                      >
-                                        Reverse
-                                      </Button>
+                                      <div className="flex gap-2">
+                                        <Button
+                                          variant="secondary"
+                                          onClick={() => editPayment(payment)}
+                                          disabled={
+                                            !!working || !!reversingPaymentId
+                                          }
+                                        >
+                                          Edit
+                                        </Button>
+                                        <Button
+                                          variant="secondary"
+                                          onClick={() =>
+                                            reversePayment(payment.id)
+                                          }
+                                          disabled={
+                                            !!working || !!reversingPaymentId
+                                          }
+                                        >
+                                          <span className="text-red-600">
+                                            Delete
+                                          </span>
+                                        </Button>
+                                      </div>
                                     )}
                                   </div>
                                 ))}
@@ -11236,6 +12295,78 @@ export default function BillingDashboard() {
                     </div>
                   </div>
 
+                  <label className="block text-sm font-medium">
+                    Email type
+                    <select
+                      className="mt-1 block h-10 w-full rounded-lg border border-slate-300 px-3"
+                      value={actionDialog.emailType}
+                      disabled={!!working}
+                      onChange={(e) => {
+                        const next = e.target.value as InvoiceEmailType;
+                        if (next === actionDialog.emailType) return;
+                        const defaults = invoiceEmailDefaults(
+                          invoiceDetail.invoiceNumber || "Invoice",
+                          actionDialog.emailType,
+                        );
+                        if (
+                          (actionDialog.subject !== defaults.subject ||
+                            actionDialog.messageBody !==
+                              defaults.messageBody) &&
+                          !window.confirm(
+                            "Switch template and replace your edited subject and message?",
+                          )
+                        )
+                          return;
+                        setActionDialog({
+                          ...actionDialog,
+                          ...invoiceEmailDefaults(
+                            invoiceDetail.invoiceNumber || "Invoice",
+                            next,
+                          ),
+                        });
+                      }}
+                    >
+                      <option value="ORIGINAL">Original Invoice</option>
+                      <option value="PENDING_PAYMENT">
+                        Pending Payment Invoice
+                      </option>
+                    </select>
+                  </label>
+                  <label className="block text-sm font-medium">
+                    Subject
+                    <input
+                      className="mt-1 block h-10 w-full rounded-lg border border-slate-300 px-3"
+                      maxLength={200}
+                      value={actionDialog.subject}
+                      disabled={!!working}
+                      onChange={(e) =>
+                        setActionDialog({
+                          ...actionDialog,
+                          subject: e.target.value,
+                        })
+                      }
+                    />
+                  </label>
+                  <label className="block text-sm font-medium">
+                    Message
+                    <textarea
+                      className="mt-1 block w-full rounded-lg border border-slate-300 p-3 text-sm"
+                      rows={7}
+                      maxLength={5000}
+                      value={actionDialog.messageBody}
+                      disabled={!!working}
+                      onChange={(e) =>
+                        setActionDialog({
+                          ...actionDialog,
+                          messageBody: e.target.value,
+                        })
+                      }
+                    />
+                    <span className="text-xs text-slate-500">
+                      Payment amounts and interest details are not automatically
+                      included in the email body.
+                    </span>
+                  </label>
                   <div className="rounded-lg border border-slate-200 p-3">
                     <div className="mb-2 text-xs font-semibold text-slate-600">
                       Attachment formats
@@ -11282,8 +12413,8 @@ export default function BillingDashboard() {
                       Previously used emails
                     </div>
                     <p className="mt-1 text-xs text-slate-500">
-                      Add an address as a CC recipient, or as the primary
-                      recipient when that field is empty.
+                      Choose To or CC for each address. You can also type new
+                      addresses below.
                     </p>
                     {usedBillingEmails.length === 0 ? (
                       <p className="mt-3 text-sm text-slate-500">
@@ -11292,12 +12423,6 @@ export default function BillingDashboard() {
                     ) : (
                       <ul className="mt-3 max-h-48 space-y-2 overflow-y-auto">
                         {usedBillingEmails.map((email) => {
-                          const selected =
-                            actionDialog.toEmail.trim().toLowerCase() ===
-                              email.toLowerCase() ||
-                            (actionDialog.ccEmails ?? []).some(
-                              (cc) => cc.toLowerCase() === email.toLowerCase(),
-                            );
                           return (
                             <li
                               key={email.toLowerCase()}
@@ -11306,40 +12431,44 @@ export default function BillingDashboard() {
                               <span className="min-w-0 break-all text-sm text-slate-700">
                                 {email}
                               </span>
-                              <button
-                                type="button"
-                                disabled={!!working || selected}
-                                aria-label={`Add ${email} as recipient`}
-                                onClick={() =>
-                                  setActionDialog((current) =>
-                                    current?.kind === "SEND"
-                                      ? current.toEmail.trim()
-                                        ? {
-                                            ...current,
-                                            ccEmails: [
-                                              ...(
-                                                current.ccEmails ?? []
-                                              ).filter(
-                                                (cc) =>
-                                                  cc.toLowerCase() !==
-                                                  email.toLowerCase(),
-                                              ),
-                                              email,
-                                            ],
-                                          }
-                                        : { ...current, toEmail: email }
-                                      : current,
-                                  )
-                                }
-                                className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                              >
-                                {selected ? (
-                                  <CheckCircle2 className="h-3.5 w-3.5" />
-                                ) : (
-                                  <Plus className="h-3.5 w-3.5" />
-                                )}
-                                {selected ? "Added" : "Add"}
-                              </button>
+                              <div className="flex gap-2">
+                                {(["To", "CC"] as const).map((target) => (
+                                  <button
+                                    key={target}
+                                    type="button"
+                                    disabled={!!working}
+                                    onClick={() =>
+                                      setActionDialog((current) => {
+                                        if (current?.kind !== "SEND")
+                                          return current;
+                                        const key = email.toLowerCase();
+                                        const to = current.toEmail
+                                          .split(/[,;\n]+/)
+                                          .map((x) => x.trim())
+                                          .filter(
+                                            (x) => x && x.toLowerCase() !== key,
+                                          );
+                                        const cc = (current.ccEmails ?? [])
+                                          .flatMap((x) => x.split(/[,;\n]+/))
+                                          .map((x) => x.trim())
+                                          .filter(
+                                            (x) => x && x.toLowerCase() !== key,
+                                          );
+                                        if (target === "To") to.push(email);
+                                        else cc.push(email);
+                                        return {
+                                          ...current,
+                                          toEmail: to.join(", "),
+                                          ccEmails: cc,
+                                        };
+                                      })
+                                    }
+                                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold hover:bg-slate-50"
+                                  >
+                                    + {target}
+                                  </button>
+                                ))}
+                              </div>
                             </li>
                           );
                         })}
@@ -11349,11 +12478,11 @@ export default function BillingDashboard() {
 
                   <label className="block">
                     <span className="mb-1.5 block text-xs font-semibold text-slate-600">
-                      Recipient Email
+                      To recipients (comma separated)
                     </span>
                     <input
                       autoFocus
-                      type="email"
+                      type="text"
                       value={actionDialog.toEmail}
                       onChange={(e) =>
                         setActionDialog({
