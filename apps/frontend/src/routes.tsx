@@ -53,6 +53,13 @@ import RequestTesting from "./pages/Home/RequestTesting";
 // import MicroReportForm from "./pages/Reports/MicroReportForm";
 // import MicroWaterReportForm from "./pages/Reports/MicroWaterReportForm";
 
+import { SystemSuitabilitySourcePicker } from "./pages/LabReports/SystemSuitability60ReportForm";
+import {
+  SystemSuitabilityNewPage,
+  SystemSuitabilityDetailsPage,
+  SystemSuitabilityListPage,
+} from "./pages/LabReports/SystemSuitability60ReportFormView";
+
 export const router = createBrowserRouter([
   {
     path: "/",
@@ -271,6 +278,57 @@ export const router = createBrowserRouter([
           <RequireAuth>
             <RequireRole roles={["CLIENT", "ADMIN", "SYSTEMADMIN"]}>
               <ApeReportForm />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+
+      {
+        path: "reports/system-suitability/new",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN"]}>
+              <SystemSuitabilitySourcePicker />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/system-suitability/new/:chapter",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN"]}>
+              <SystemSuitabilityNewPage />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/system-suitability/:id/edit",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN"]}>
+              <SystemSuitabilityDetailsPage edit />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/system-suitability/:id",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA"]}>
+              <SystemSuitabilityDetailsPage />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/system-suitability",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA"]}>
+              <SystemSuitabilityListPage />
             </RequireRole>
           </RequireAuth>
         ),

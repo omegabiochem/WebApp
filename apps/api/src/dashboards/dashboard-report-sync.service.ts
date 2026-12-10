@@ -1,6 +1,160 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
+// SYS uses the existing DashboardReport table, but a dedicated sourceType so
+// it cannot be confused with a client submission or the original OM report.
+export const SYS_DASHBOARD_SOURCE = 'SYSTEM_SUITABILITY';
+const SYS_INCLUDE = { systemSuitability: true } satisfies Prisma.ReportInclude;
+type SysDashboardReport = Prisma.ReportGetPayload<{
+  include: typeof SYS_INCLUDE;
+}>;
+
+export function systemSuitabilityDashboardStatus(status: string) {
+  if (status === 'UNDER_QA_FINAL_REVIEW') return 'UNDER_QA_REVIEW';
+  if (status === 'FINAL_APPROVED') return 'APPROVED';
+  return status;
+}
+
+// Pass the same transaction that writes the report and its audit history.
+export async function syncSystemSuitabilityDashboard(
+  tx: Prisma.TransactionClient,
+  report: SysDashboardReport,
+) {
+  const d = report.systemSuitability;
+  if (
+    !d ||
+    report.formType !== 'SYSTEM_SUITABILITY' ||
+    report.reportType !== 'SYSTEM_SUITABILITY_REPORT'
+  ) {
+    throw new Error('Invalid System Suitability dashboard source');
+  }
+  const source = await tx.report.findUnique({
+    where: { id: d.sourceReportId },
+    select: {
+      microMix: { select: { dateSent: true } },
+      microMixWater: { select: { dateSent: true } },
+      sterility: { select: { dateSent: true } },
+      ape: { select: { dateSent: true } },
+      apeValidationReport: { select: { dateSent: true } },
+      apeReport: { select: { dateSent: true } },
+    },
+  });
+  const sourceDateSent =
+    source?.microMix?.dateSent ??
+    source?.microMixWater?.dateSent ??
+    source?.sterility?.dateSent ??
+    source?.ape?.dateSent ??
+    source?.apeValidationReport?.dateSent ??
+    source?.apeReport?.dateSent ??
+    null;
+  const reportNumber = d.sysLoginNumber ?? report.reportNumber;
+  const status = systemSuitabilityDashboardStatus(report.status);
+  const typeOfTest = d.chapter.replace('_', ' ');
+  const data = {
+    formType: report.formType,
+    // Display the original submission number, NOT the unique internal SYS row number.
+    formNumber: d.sourceFormNumber,
+    reportNumber,
+    prefix: report.prefix,
+    clientCode: report.clientCode,
+    client: d.client,
+    description: d.description,
+    lotNo: d.lotNo,
+    typeOfTest,
+    dateSent: sourceDateSent,
+    dateTested: d.dateTested,
+    dateCompleted: d.dateCompleted,
+    testSopNo: d.testSopNo,
+    comments: d.comments,
+    testedBy: d.testedBy,
+    testedDate: d.testedDate,
+    reviewedBy: d.reviewedBy,
+    reviewedDate: d.reviewedDate,
+    status,
+    detailStatus: status,
+    version: report.version,
+    sourceLockedAt: report.lockedAt,
+    sourceCreatedBy: report.createdBy,
+    sourceUpdatedBy: report.updatedBy,
+    reportNumberAssignedAt: report.ReportnumberAssignedAt,
+    reportNumberAssignedBy: report.ReportnumberAssignedBy,
+    createdAt: report.createdAt,
+    updatedAt: report.updatedAt,
+    detailCreatedAt: d.createdAt,
+    detailUpdatedAt: d.updatedAt,
+    searchableText: [
+      reportNumber,
+      d.sourceFormNumber,
+      d.sourceReportNumber,
+      report.formNumber,
+      d.client,
+      report.clientCode,
+      d.description,
+      d.lotNo,
+      typeOfTest,
+      `SYS ${d.chapter.replace('USP_', '')}`,
+      d.testReference,
+      d.testSopNo,
+      d.comments,
+      d.result,
+      d.testedBy,
+      d.reviewedBy,
+      status,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase(),
+  } satisfies Prisma.DashboardReportUncheckedUpdateInput;
+  await tx.dashboardReport.upsert({
+    where: {
+      sourceType_sourceId: {
+        sourceType: SYS_DASHBOARD_SOURCE,
+        sourceId: report.id,
+      },
+    },
+    create: { sourceType: SYS_DASHBOARD_SOURCE, sourceId: report.id, ...data },
+    update: data,
+  });
+  // Remove only a stale SYS projection accidentally made by an older rebuild.
+  await tx.dashboardReport.deleteMany({
+    where: {
+      sourceType: 'MICRO_REPORT',
+      sourceId: report.id,
+      formType: 'SYSTEM_SUITABILITY',
+    },
+  });
+}
+
+// Repair pre-existing SYS reports without renumbering them or modifying their
+// signatures/status history. A source-row lock prevents racing a save/sign.
+export async function repairSystemSuitabilityDashboard(prisma: PrismaService) {
+  const stale = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT r."id" FROM "Report" r
+    JOIN "SystemSuitabilityReportDetails" d ON d."reportId" = r."id"
+    LEFT JOIN "DashboardReport" q ON q."sourceId" = r."id"
+      AND q."sourceType" = 'SYSTEM_SUITABILITY'
+    WHERE r."formType" = 'SYSTEM_SUITABILITY' AND r."reportType" = 'SYSTEM_SUITABILITY_REPORT'
+      AND (q."id" IS NULL OR q."version" <> r."version")
+    ORDER BY r."id"
+  `;
+  for (const { id } of stale) {
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Report" WHERE "id" = ${id} FOR UPDATE`;
+      const report = await tx.report.findUnique({
+        where: { id },
+        include: SYS_INCLUDE,
+      });
+      if (
+        report?.systemSuitability &&
+        report.formType === 'SYSTEM_SUITABILITY' &&
+        report.reportType === 'SYSTEM_SUITABILITY_REPORT'
+      ) {
+        await syncSystemSuitabilityDashboard(tx, report);
+      }
+    });
+  }
+}
+
 @Injectable()
 export class DashboardReportSyncService {
   constructor(private readonly prisma: PrismaService) {}
@@ -194,9 +348,29 @@ export class DashboardReportSyncService {
       await this.removeMicroReport(reportId);
       return;
     }
+    // Rebuilds must not turn SYS rows into legacy MICRO_REPORT projections.
+    if (
+      report.formType === 'SYSTEM_SUITABILITY' &&
+      report.reportType === 'SYSTEM_SUITABILITY_REPORT'
+    ) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "Report" WHERE "id" = ${reportId} FOR UPDATE`;
+        const sys = await tx.report.findUnique({
+          where: { id: reportId },
+          include: SYS_INCLUDE,
+        });
+        if (sys?.systemSuitability)
+          await syncSystemSuitabilityDashboard(tx, sys);
+      });
+      return;
+    }
 
     const details =
-      report.microMix ?? report.microMixWater ?? report.sterility ?? report.ape ?? null;
+      report.microMix ??
+      report.microMixWater ??
+      report.sterility ??
+      report.ape ??
+      null;
 
     const client = details?.client ?? null;
 
@@ -456,7 +630,6 @@ export class DashboardReportSyncService {
     });
   }
 
-
   private async assertDashboardSnapshot(
     sourceType: 'MICRO_REPORT' | 'CHEMISTRY_REPORT',
     sourceId: string,
@@ -596,7 +769,7 @@ export class DashboardReportSyncService {
   async removeMicroReport(reportId: string) {
     await this.prisma.dashboardReport.deleteMany({
       where: {
-        sourceType: 'MICRO_REPORT',
+        sourceType: { in: ['MICRO_REPORT', SYS_DASHBOARD_SOURCE] },
         sourceId: reportId,
       },
     });

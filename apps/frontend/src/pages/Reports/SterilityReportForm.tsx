@@ -539,60 +539,59 @@ export default function SterilityReportForm({
 
   const canShowFloatingUi = !embedded || isWorkspaceActive;
 
-const backToDashboard = () => {
-  if (returnTo) {
-    return navigate(decodeURIComponent(returnTo), {
+  const backToDashboard = () => {
+    if (returnTo) {
+      return navigate(decodeURIComponent(returnTo), {
+        replace: true,
+      });
+    }
+
+    if (role === "CLIENT") {
+      return navigate("/clientDashboard", {
+        replace: true,
+      });
+    }
+
+    if (role === "FRONTDESK") {
+      return navigate("/frontdeskDashboard", {
+        replace: true,
+      });
+    }
+
+    if (role === "MICRO") {
+      return navigate("/microDashboard", {
+        replace: true,
+      });
+    }
+
+    if (role === "MC") {
+      return navigate("/mcDashboard", {
+        replace: true,
+      });
+    }
+
+    if (role === "QA") {
+      return navigate("/qaDashboard", {
+        replace: true,
+      });
+    }
+
+    if (role === "ADMIN") {
+      return navigate("/adminDashboard", {
+        replace: true,
+      });
+    }
+
+    if (role === "SYSTEMADMIN") {
+      return navigate("/systemAdminDashboard", {
+        replace: true,
+      });
+    }
+
+    return navigate("/home", {
       replace: true,
     });
-  }
-
-  if (role === "CLIENT") {
-    return navigate("/clientDashboard", {
-      replace: true,
-    });
-  }
-
-  if (role === "FRONTDESK") {
-    return navigate("/frontdeskDashboard", {
-      replace: true,
-    });
-  }
-
-  if (role === "MICRO") {
-    return navigate("/microDashboard", {
-      replace: true,
-    });
-  }
-
-  if (role === "MC") {
-    return navigate("/mcDashboard", {
-      replace: true,
-    });
-  }
-
-
-  if (role === "QA") {
-    return navigate("/qaDashboard", {
-      replace: true,
-    });
-  }
-
-  if (role === "ADMIN") {
-    return navigate("/adminDashboard", {
-      replace: true,
-    });
-  }
-
-  if (role === "SYSTEMADMIN") {
-    return navigate("/systemAdminDashboard", {
-      replace: true,
-    });
-  }
-
-  return navigate("/home", {
-    replace: true,
-  });
-};
+  };
 
   const routeMode = params.get("mode");
   const urlTemplateId = params.get("templateId");
@@ -1526,17 +1525,17 @@ const backToDashboard = () => {
   //   event.preventDefault();
   // });
 
- const fallbackRoute = useMemo(() => {
-  if (role === "CLIENT") return "/clientDashboard";
-  if (role === "FRONTDESK") return "/frontdeskDashboard";
-  if (role === "MICRO") return "/microDashboard";
-  if (role === "MC") return "/mcDashboard";
-  if (role === "QA") return "/qaDashboard";
-  if (role === "ADMIN") return "/adminDashboard";
-  if (role === "SYSTEMADMIN") return "/systemAdminDashboard";
+  const fallbackRoute = useMemo(() => {
+    if (role === "CLIENT") return "/clientDashboard";
+    if (role === "FRONTDESK") return "/frontdeskDashboard";
+    if (role === "MICRO") return "/microDashboard";
+    if (role === "MC") return "/mcDashboard";
+    if (role === "QA") return "/qaDashboard";
+    if (role === "ADMIN") return "/adminDashboard";
+    if (role === "SYSTEMADMIN") return "/systemAdminDashboard";
 
-  return "/home";
-}, [role]);
+    return "/home";
+  }, [role]);
 
   const handleClose = () => {
     if (onClose) return onClose();
@@ -1979,7 +1978,7 @@ const backToDashboard = () => {
                 ? "STERILITY SUBMISSION FORM"
                 : "STERILITY REPORT"}
             </div>
-            <div className="text-right text-[12px] font-bold font-medium">
+            <div className="text-right text-[12px] font-bold">
               {!isTemplateMode && reportNumber ? <> {reportNumber}</> : null}
             </div>
           </div>

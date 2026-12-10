@@ -43,6 +43,9 @@ model Report {
   apeValidationReport ApeValidationReportDetails?
   apeReport           ApeReportDetails?
   statusHistory       StatusHistory[]
+  systemSuitability   SystemSuitabilityReportDetails?  @relation("SystemSuitabilityOwnReport")
+  suitabilityChildren SystemSuitabilityReportDetails[] @relation("SystemSuitabilitySourceReport")
+  suitabilityLogin    SystemSuitabilityLogin?          @relation("SystemSuitabilityLoginSource")
 
   // -------------------------
   // BILLING
@@ -437,8 +440,12 @@ model Attachment {
   storageDriver String               @default("local")
   report        Report               @relation(fields: [reportId], references: [id], onDelete: Cascade)
 
+  deletedAt DateTime?
+  deletedBy String?
+
   @@unique([reportId, checksum])
   @@index([reportId])
+  @@index([reportId, deletedAt])
 }
 
 model StatusHistory {
@@ -624,8 +631,12 @@ model ChemistryAttachment {
   storageDriver String               @default("local")
   report        ChemistryReport      @relation(fields: [chemistryId], references: [id], onDelete: Cascade)
 
+  deletedAt DateTime?
+  deletedBy String?
+
   @@unique([chemistryId, checksum])
   @@index([chemistryId])
+  @@index([chemistryId, deletedAt])
 }
 
 model MessageThread {
@@ -644,21 +655,21 @@ model MessageThread {
 }
 
 model Message {
-  id          String     @id @default(cuid())
-  threadId    String
-  senderId    String
-  senderRole  UserRole
-  senderName  String?
-  body        String
-  mentions    UserRole[] @default([])
-  mentionedUserIds String[] @default([])
-  isDirect Boolean @default(false)
-  attachments Json?
-  createdAt   DateTime   @default(now())
-  readAt      DateTime?
+  id               String     @id @default(cuid())
+  threadId         String
+  senderId         String
+  senderRole       UserRole
+  senderName       String?
+  body             String
+  mentions         UserRole[] @default([])
+  mentionedUserIds String[]   @default([])
+  isDirect         Boolean    @default(false)
+  attachments      Json?
+  createdAt        DateTime   @default(now())
+  readAt           DateTime?
 
-  deletedAt DateTime?
-  deletedBy String?
+  deletedAt              DateTime?
+  deletedBy              String?
   forwardedFromMessageId String?
 
   forwardNote   String?
@@ -711,6 +722,7 @@ model ClientNotificationEmail {
 }
 
 enum FormType {
+  SYSTEM_SUITABILITY
   MICRO_MIX
   MICRO_MIX_WATER
   STERILITY
@@ -2026,4 +2038,68 @@ model TestingInquiry {
   @@index([createdAt])
   @@index([status, createdAt])
   @@index([ipHash, createdAt])
+}
+
+// System Suitability: one independent report per USP chapter and test run.
+enum SystemSuitabilityChapter {
+  USP_60
+  USP_61
+  USP_62
+}
+
+enum SystemSuitabilityResult {
+  PASS
+  FAIL
+}
+
+model SystemSuitabilityReportDetails {
+  reportId           String                   @id
+  sourceReportId     String
+  requestId          String                   @unique
+  // Shared login; nullable for legacy reports.
+  sysLoginNumber     String?
+  chapter            SystemSuitabilityChapter
+  client             String?
+  description        String?
+  lotNo              String?
+  sourceFormNumber   String
+  sourceReportNumber String?
+  testReference      String
+  testSopNo          String
+  dateTested         DateTime?                @db.Date
+  dateCompleted      DateTime?                @db.Date
+  result             SystemSuitabilityResult?
+  organisms          Json
+  comments           String                   @default("")
+  testedBy           String?
+  testedByUserId     String?
+  testedDate         DateTime?
+  reviewedBy         String?
+  reviewedByUserId   String?
+  reviewedDate       DateTime?
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+
+  report       Report @relation("SystemSuitabilityOwnReport", fields: [reportId], references: [id], onDelete: Cascade)
+  sourceReport Report @relation("SystemSuitabilitySourceReport", fields: [sourceReportId], references: [id], onDelete: Restrict)
+
+  loginGroup SystemSuitabilityLogin? @relation(fields: [sysLoginNumber], references: [loginNumber], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([sourceReportId, chapter])
+  @@index([sysLoginNumber])
+}
+
+model SystemSuitabilitySequence {
+  year       Int @id
+  lastNumber Int @default(0)
+}
+
+model SystemSuitabilityLogin {
+  sourceReportId  String   @id
+  loginNumber     String   @unique
+  lastReportIndex Int      @default(0)
+  createdAt       DateTime @default(now())
+
+  sourceReport Report                           @relation("SystemSuitabilityLoginSource", fields: [sourceReportId], references: [id], onDelete: Restrict)
+  reports      SystemSuitabilityReportDetails[]
 }

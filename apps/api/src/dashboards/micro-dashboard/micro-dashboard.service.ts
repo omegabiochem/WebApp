@@ -1,6 +1,10 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import { FormType, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
+import {
+  repairSystemSuitabilityDashboard,
+  SYS_DASHBOARD_SOURCE,
+} from 'src/dashboards/dashboard-report-sync.service';
 // import {
 //   MICRO_ALLOWED_STATUSES,
 //   STERILITY_APE_ALLOWED_STATUSES,
@@ -139,9 +143,19 @@ function getFormTypesFromQuery(form?: string): FormType[] {
     case 'APE':
       return ['APE'];
 
+    case 'SYS':
+    case 'SYSTEM_SUITABILITY':
+      return ['SYSTEM_SUITABILITY'];
+
     case 'ALL':
     default:
-      return ['MICRO_MIX', 'MICRO_MIX_WATER', 'STERILITY', 'APE'];
+      return [
+        'MICRO_MIX',
+        'MICRO_MIX_WATER',
+        'STERILITY',
+        'APE',
+        'SYSTEM_SUITABILITY',
+      ];
   }
 }
 
@@ -183,14 +197,19 @@ export class MicroDashboardService {
     const reportSearch = String(query.report || '').trim();
 
     const formTypes = getFormTypesFromQuery(query.form);
+    if (formTypes.includes('SYSTEM_SUITABILITY')) {
+      await repairSystemSuitabilityDashboard(this.prisma);
+    }
 
     const dateField = safeDateField(query.dateField || query.sortBy);
     const sort: Prisma.SortOrder = query.sortDir === 'asc' ? 'asc' : 'desc';
 
     const where: Prisma.DashboardReportWhereInput = {
-      formType: {
-        in: formTypes,
-      },
+      formType: { in: formTypes },
+      OR: [
+        { formType: { not: 'SYSTEM_SUITABILITY' }, sourceType: 'MICRO_REPORT' },
+        { formType: 'SYSTEM_SUITABILITY', sourceType: SYS_DASHBOARD_SOURCE },
+      ],
     };
 
     // const allowedStatuses = getAllowedStatusesFromQuery(query.form);
@@ -258,6 +277,10 @@ export class MicroDashboardService {
         OR: [
           { formNumber: { contains: reportSearch, mode: 'insensitive' } },
           { reportNumber: { contains: reportSearch, mode: 'insensitive' } },
+          {
+            formType: 'SYSTEM_SUITABILITY',
+            searchableText: { contains: reportSearch, mode: 'insensitive' },
+          },
         ],
       });
     }
@@ -292,7 +315,9 @@ export class MicroDashboardService {
       (rangeType === 'FORM' && hasFormRange) ||
       (rangeType === 'REPORT' && hasReportRange);
 
-    const orderBy = [{ [dateField]: sort }, { id: 'asc' }] as any;
+    const sortField =
+      query.sortBy === 'reportNumber' ? 'reportNumber' : dateField;
+    const orderBy = [{ [sortField]: sort }, { id: 'asc' }] as any;
 
     if (needsNumberRange) {
       const allRows = await this.prisma.dashboardReport.findMany({

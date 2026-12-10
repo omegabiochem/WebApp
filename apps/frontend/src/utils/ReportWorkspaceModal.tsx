@@ -16,6 +16,7 @@ import ApeReportForm from "../pages/Reports/ApeReportForm";
 import ApeValidationReport from "../pages/LabReports/ApeValidationReport";
 import ApeReport from "../pages/LabReports/ApeReport";
 import { api } from "../lib/api";
+import { SystemSuitabilityWorkspaceReport } from "../pages/LabReports/SystemSuitability60ReportFormView";
 
 type WorkspaceMode = "VIEW" | "UPDATE";
 type WorkspaceLayout = "VERTICAL" | "HORIZONTAL";
@@ -112,6 +113,8 @@ export default function ReportWorkspaceModal({
   );
 
   function getChipLabel(r: ReportItem) {
+    if (r.formType === "SYSTEM_SUITABILITY")
+      return `${r.reportNumber || r.formNumber} · ${r.typeOfTest || "SYS"}`;
     if (useReportNumberChip) {
       return r.reportNumber?.trim() || r.formNumber;
     }
@@ -307,6 +310,36 @@ export default function ReportWorkspaceModal({
     };
   }, [open, reports]);
 
+  const sysDirty = React.useRef(new Set<string>());
+  const sysBusy = React.useRef(new Set<string>());
+  React.useEffect(() => {
+    if (!open) {
+      sysDirty.current.clear();
+      sysBusy.current.clear();
+    } else if (mode === "UPDATE") {
+      setPaneByReportId((prev) => {
+        const next = { ...prev };
+        for (const report of reports)
+          if (report.formType === "SYSTEM_SUITABILITY")
+            next[report.id] = "REPORT";
+        return next;
+      });
+    }
+  }, [open, mode]);
+  function changeSysFlag(set: Set<string>, id: string, flag: boolean) {
+    if (flag) set.add(id);
+    else set.delete(id);
+  }
+  function closeWorkspace() {
+    if (sysBusy.current.size) return;
+    if (
+      sysDirty.current.size &&
+      !window.confirm("You have unsaved changes. Close anyway?")
+    )
+      return;
+    sysDirty.current.clear();
+    onClose();
+  }
   if (!open || !reports.length) return null;
 
   const shouldLaunchCorrectionInUpdate =
@@ -588,10 +621,20 @@ export default function ReportWorkspaceModal({
       return "REPORT";
     }
 
+    if (r.formType === "SYSTEM_SUITABILITY") return "REPORT";
     return paneFor(String(r.status));
   }
 
   function setPane(r: ReportItem, pane: ViewPane) {
+    if (r.formType === "SYSTEM_SUITABILITY" && pane !== getPane(r)) {
+      if (sysBusy.current.has(r.id)) return;
+      if (
+        sysDirty.current.has(r.id) &&
+        !window.confirm("You have unsaved changes. Discard and switch tabs?")
+      )
+        return;
+      sysDirty.current.delete(r.id);
+    }
     setPaneByReportId((prev) => ({
       ...prev,
       [r.id]: pane,
@@ -682,7 +725,7 @@ export default function ReportWorkspaceModal({
     <div
       className="fixed inset-0 z-[9999] bg-black/40 p-4"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) closeWorkspace();
       }}
     >
       <div
@@ -743,7 +786,7 @@ export default function ReportWorkspaceModal({
             <button
               type="button"
               className="rounded-lg border px-3 py-1.5 text-sm hover:bg-slate-50"
-              onClick={onClose}
+              onClick={closeWorkspace}
             >
               Close
             </button>
@@ -833,10 +876,27 @@ export default function ReportWorkspaceModal({
                   )}
                 </div>
 
-                {/* ONLY APE gets Form / Report / Attachments tabs here */}
-                {r.formType === "APE" && renderMainTabs(r)}
+                {/* Shared Form / Report / Attachments switcher */}
+                {(r.formType === "APE" ||
+                  r.formType === "SYSTEM_SUITABILITY") &&
+                  renderMainTabs(r)}
 
-                {mode === "VIEW" ? (
+                {r.formType === "SYSTEM_SUITABILITY" ? (
+                  <SystemSuitabilityWorkspaceReport
+                    key={r.id}
+                    id={r.id}
+                    version={r.version}
+                    pane={getPane(r)}
+                    mode={mode}
+                    onChanged={(updated) => handleReportChanged(r, updated)}
+                    onDirtyChange={(dirty) =>
+                      changeSysFlag(sysDirty.current, r.id, dirty)
+                    }
+                    onBusyChange={(busy) =>
+                      changeSysFlag(sysBusy.current, r.id, busy)
+                    }
+                  />
+                ) : mode === "VIEW" ? (
                   <>
                     {r.formType === "MICRO_MIX" && (
                       <MicroMixReportFormView

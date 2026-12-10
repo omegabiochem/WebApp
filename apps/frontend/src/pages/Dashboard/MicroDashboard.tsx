@@ -33,6 +33,16 @@ import ApeValidationReport from "../LabReports/ApeValidationReport";
 import ApeReportView from "../LabReports/ApeReportView";
 import ApeValidationReportView from "../LabReports/ApeValidationReportView";
 import { socket } from "../../lib/socket";
+import {
+  getSuitability,
+  loadSuitabilitySourceForm,
+  type SuitabilityReport,
+  type SuitabilitySourceForm,
+} from "../LabReports/SystemSuitability60ReportForm";
+import {
+  SystemSuitabilityDashboardSheet,
+  SystemSuitabilityWorkspaceReport,
+} from "../LabReports/SystemSuitability60ReportFormView";
 
 // -----------------------------
 // Types
@@ -164,9 +174,28 @@ const STERILITY_ONLY_STATUSES = [
   "CHANGE_REQUESTED",
 ] as const;
 
-type ReportKind = "MICRO" | "MICRO_WATER" | "STERILITY" | "APE";
+const SYS_ONLY_STATUSES = [
+  "ALL",
+  "DRAFT",
+  "UNDER_TESTING_REVIEW",
+  "UNDER_QA_REVIEW",
+  "APPROVED",
+  "LOCKED",
+  "VOID",
+] as const;
+const ALL_STATUS_OPTIONS = [
+  ...new Set<string>([
+    ...MICRO_ONLY_STATUSES,
+    ...STERILITY_ONLY_STATUSES,
+    ...SYS_ONLY_STATUSES,
+  ]),
+];
+const isSys = (r: Pick<Report, "formType">) =>
+  r.formType === "SYSTEM_SUITABILITY";
+type ReportKind = "MICRO" | "MICRO_WATER" | "STERILITY" | "APE" | "SYS";
 
 function getReportKind(r: Report): ReportKind {
+  if (isSys(r)) return "SYS";
   if (r.formType === "MICRO_MIX") return "MICRO";
   if (r.formType === "MICRO_MIX_WATER") return "MICRO_WATER";
   if (r.formType === "APE") return "APE";
@@ -174,6 +203,8 @@ function getReportKind(r: Report): ReportKind {
 }
 
 function getNextStatusesForReport(r: Report): string[] {
+  // SYS status transitions require individual electronic signatures.
+  if (isSys(r)) return [];
   const s = String(r.status);
 
   if (r.formType === "STERILITY" || r.formType === "APE") {
@@ -287,21 +318,68 @@ function BulkPrintArea({
   onAfterPrint: () => void;
   printPane?: "FORM" | "REPORT";
 }) {
-  if (!reports.length) return null;
-
+  const [sysPrint, setSysPrint] = useState<Record<
+    string,
+    { report: SuitabilityReport; sourceForm?: SuitabilitySourceForm }
+  > | null>(null);
+  const resolvePrintPane = (r: Report): "FORM" | "REPORT" =>
+    printPane ??
+    (["DRAFT", "UNDER_DRAFT_REVIEW", "SUBMITTED_BY_CLIENT"].includes(
+      String(r.status),
+    )
+      ? "FORM"
+      : "REPORT");
+  const jobKey = reports
+    .map((r) => `${r.id}:${r.version}:${resolvePrintPane(r)}`)
+    .join("|");
+  const afterRef = React.useRef(onAfterPrint);
+  afterRef.current = onAfterPrint;
   const isSingle = reports.length === 1;
-
   React.useEffect(() => {
+    let active = true;
+    setSysPrint(null);
+    if (!reports.length) {
+      afterRef.current();
+      return;
+    }
+    const sourceRequests = new Map<string, Promise<SuitabilitySourceForm>>();
+    Promise.all(
+      reports.filter(isSys).map(async (r) => {
+        const report = await getSuitability(r.id);
+        let sourceForm: SuitabilitySourceForm | undefined;
+        if (resolvePrintPane(r) === "FORM") {
+          const id = report.parentReportId;
+          if (!sourceRequests.has(id))
+            sourceRequests.set(id, loadSuitabilitySourceForm(id));
+          sourceForm = await sourceRequests.get(id)!;
+        }
+        return [report.id, { report, sourceForm }] as const;
+      }),
+    )
+      .then((rows) => {
+        if (active) setSysPrint(Object.fromEntries(rows));
+      })
+      .catch((e) => {
+        if (active) {
+          toast.error(e?.message || "Unable to load SYS reports for printing");
+          afterRef.current();
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [jobKey]);
+  React.useEffect(() => {
+    if (!sysPrint) return;
     const tid = window.setTimeout(() => window.print(), 200);
-
-    const handleAfterPrint = () => onAfterPrint();
+    const handleAfterPrint = () => afterRef.current();
     window.addEventListener("afterprint", handleAfterPrint);
-
     return () => {
       clearTimeout(tid);
       window.removeEventListener("afterprint", handleAfterPrint);
     };
-  }, [reports, onAfterPrint]);
+  }, [sysPrint]);
+  if (!reports.length || !sysPrint) return null;
 
   return (
     <div id="bulk-print-root" className="hidden print:block">
@@ -313,6 +391,23 @@ function BulkPrintArea({
           )
             ? "FORM"
             : "REPORT");
+
+        if (isSys(r)) {
+          const entry = sysPrint[r.id];
+          return entry ? (
+            <div
+              key={r.id}
+              className={`report-page ${paneToPrint === "REPORT" ? "sys-bulk-page" : ""}`}
+            >
+              <SystemSuitabilityDashboardSheet
+                report={entry.report}
+                sourceForm={entry.sourceForm}
+                bulkPrint
+                pane={paneToPrint}
+              />
+            </div>
+          ) : null;
+        }
 
         if (r.formType === "MICRO_MIX") {
           return (
@@ -426,7 +521,13 @@ function ApeChildPrintArea({
 }
 
 const DEFAULT_MICRO_FILTERS = {
-  formFilter: "ALL" as "ALL" | "MICRO" | "MICRO_WATER" | "STERILITY" | "APE",
+  formFilter: "ALL" as
+    | "ALL"
+    | "MICRO"
+    | "MICRO_WATER"
+    | "STERILITY"
+    | "APE"
+    | "SYS",
   statusFilter: "ALL",
   searchClient: "",
   searchReport: "",
@@ -757,6 +858,8 @@ export default function MicroDashboard() {
         return "STERILITY";
       case "APE":
         return "APE";
+      case "SYSTEM_SUITABILITY":
+        return "SYS";
       default:
         return ft || "-";
     }
@@ -774,7 +877,9 @@ export default function MicroDashboard() {
         return r.client || "-";
 
       case "formType":
-        return niceFormType(r.formType);
+        return isSys(r)
+          ? `SYS ${String(r.typeOfTest || "").replace(/^USP\s*/, "")}`.trim()
+          : niceFormType(r.formType);
 
       case "dateSent":
         return formatDate(r.dateSent);
@@ -803,7 +908,13 @@ export default function MicroDashboard() {
     });
   };
 
-  type FormFilter = "ALL" | "MICRO" | "MICRO_WATER" | "STERILITY" | "APE";
+  type FormFilter =
+    | "ALL"
+    | "MICRO"
+    | "MICRO_WATER"
+    | "STERILITY"
+    | "APE"
+    | "SYS";
 
   const [formFilter, setFormFilter] = useState<FormFilter>(
     initialFilters.formFilter,
@@ -1000,6 +1111,19 @@ export default function MicroDashboard() {
       }
     };
   }, [scheduleLiveDashboardRefresh]);
+  useEffect(() => {
+    if (formFilter !== "SYS" && formFilter !== "ALL") return;
+    const refresh = () => {
+      if (document.visibilityState === "visible")
+        scheduleLiveDashboardRefresh();
+    };
+    window.addEventListener("focus", refresh);
+    const timer = window.setInterval(refresh, 30000);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.clearInterval(timer);
+    };
+  }, [formFilter, scheduleLiveDashboardRefresh]);
 
   const [singlePrintJob, setSinglePrintJob] = useState<{
     report: Report;
@@ -1039,14 +1163,23 @@ export default function MicroDashboard() {
   const [workspaceActiveId, setWorkspaceActiveId] = useState<string | null>(
     null,
   );
+  const [workspaceSysSnapshots, setWorkspaceSysSnapshots] = useState<Report[]>(
+    [],
+  );
   const workspaceReports = useMemo(() => {
     const map = new Map<string, Report>();
 
+    workspaceSysSnapshots.forEach((r) => map.set(r.id, r));
     Object.values(selectedReportsById).forEach((r) => map.set(r.id, r));
     reports.forEach((r) => map.set(r.id, r));
+    workspaceSysSnapshots.forEach((r) => {
+      const current = map.get(r.id);
+      if (!current || (r.version ?? 0) > (current.version ?? 0))
+        map.set(r.id, r);
+    });
 
     return workspaceIds.map((id) => map.get(id)).filter(Boolean) as Report[];
-  }, [workspaceIds, reports, selectedReportsById]);
+  }, [workspaceIds, reports, selectedReportsById, workspaceSysSnapshots]);
 
   const fetchMicroDashboardReports = async () => {
     const params = new URLSearchParams();
@@ -1079,8 +1212,10 @@ export default function MicroDashboard() {
       params.set("discardedCorrectionIds", discardedCorrectionIds.join(","));
     }
 
-    if (debouncedSearchClient.trim()) params.set("client", debouncedSearchClient.trim());
-    if (debouncedSearchReport.trim()) params.set("report", debouncedSearchReport.trim());
+    if (debouncedSearchClient.trim())
+      params.set("client", debouncedSearchClient.trim());
+    if (debouncedSearchReport.trim())
+      params.set("report", debouncedSearchReport.trim());
     if (debouncedSearchText.trim()) params.set("q", debouncedSearchText.trim());
 
     const dateRange = getPresetRange(datePreset, fromDate, toDate);
@@ -1088,11 +1223,15 @@ export default function MicroDashboard() {
     if (dateRange.from) params.set("from", dateRange.from);
     if (dateRange.to) params.set("to", dateRange.to);
 
-    if (debouncedFormNoFrom.trim()) params.set("formFrom", debouncedFormNoFrom.trim());
-    if (debouncedFormNoTo.trim()) params.set("formTo", debouncedFormNoTo.trim());
+    if (debouncedFormNoFrom.trim())
+      params.set("formFrom", debouncedFormNoFrom.trim());
+    if (debouncedFormNoTo.trim())
+      params.set("formTo", debouncedFormNoTo.trim());
 
-    if (debouncedReportNoFrom.trim()) params.set("reportFrom", debouncedReportNoFrom.trim());
-    if (debouncedReportNoTo.trim()) params.set("reportTo", debouncedReportNoTo.trim());
+    if (debouncedReportNoFrom.trim())
+      params.set("reportFrom", debouncedReportNoFrom.trim());
+    if (debouncedReportNoTo.trim())
+      params.set("reportTo", debouncedReportNoTo.trim());
 
     return api<{
       rows: Report[];
@@ -1321,6 +1460,8 @@ export default function MicroDashboard() {
   const correctionCloseTimerRef = React.useRef<number | null>(null);
 
   const statusOptions = useMemo(() => {
+    if (formFilter === "SYS") return SYS_ONLY_STATUSES;
+    if (formFilter === "ALL") return ALL_STATUS_OPTIONS;
     if (formFilter === "STERILITY" || formFilter === "APE") {
       return STERILITY_ONLY_STATUSES;
     }
@@ -1518,6 +1659,15 @@ export default function MicroDashboard() {
     if (isTerminalStatus(r.status)) return false;
 
     const role = user?.role as Role | undefined;
+    if (isSys(r)) {
+      if (["DRAFT", "UNDER_TESTING_REVIEW"].includes(r.status)) {
+        return ["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(role || "");
+      }
+      if (["UNDER_QA_REVIEW", "UNDER_QA_FINAL_REVIEW"].includes(r.status)) {
+        return ["QA", "ADMIN", "SYSTEMADMIN"].includes(role || "");
+      }
+      return false;
+    }
 
     if (r.formType === "STERILITY" || r.formType === "APE") {
       const sterilityFieldsUsedOnForm =
@@ -1794,7 +1944,7 @@ export default function MicroDashboard() {
   const selected = selectedReportObjects;
 
   const selectedSameKindAndStatus = useMemo(() => {
-    if (!selected.length) return false;
+    if (!selected.length || selected.some(isSys)) return false;
 
     const kind0 = getReportKind(selected[0]);
     const status0 = String(selected[0].status);
@@ -1818,6 +1968,7 @@ export default function MicroDashboard() {
   }, []);
 
   async function autoAdvanceAndOpen(r: Report, actor: string): Promise<Report> {
+    if (isSys(r)) return r;
     let updatedReport: Report | null = null;
 
     const move = async (nextStatus: string, reason: string) => {
@@ -2037,6 +2188,8 @@ export default function MicroDashboard() {
         return "Sterility";
       case "APE":
         return "APE";
+      case "SYS":
+        return "SYS";
       default:
         return "All";
     }
@@ -2215,6 +2368,10 @@ export default function MicroDashboard() {
   };
 
   async function applyBulkStatusChange(toStatus: string) {
+    if (selected.some(isSys)) {
+      toast.error("SYS reports require individual signatures");
+      return;
+    }
     setBulkUpdating(true);
 
     try {
@@ -2370,6 +2527,7 @@ export default function MicroDashboard() {
     if (targets.length > 1) {
       setSelectedReport(null);
       setSelectedModalMode("VIEW");
+      setWorkspaceSysSnapshots(targets.filter(isSys));
       setWorkspaceIds(targets.map((r) => r.id));
       setWorkspaceMode("VIEW");
       setWorkspaceLayout("VERTICAL");
@@ -2418,6 +2576,7 @@ export default function MicroDashboard() {
     setSelectedReport(null);
     setSelectedModalMode("UPDATE");
 
+    setWorkspaceSysSnapshots(targets.filter(isSys));
     setWorkspaceIds(targets.map((r) => r.id));
     setWorkspaceMode("UPDATE");
     setWorkspaceLayout("VERTICAL");
@@ -2427,6 +2586,13 @@ export default function MicroDashboard() {
 
   function handleWorkspaceReportChanged(updated: any) {
     if (!updated?.id) return;
+    if (isSys(updated)) {
+      setWorkspaceSysSnapshots((prev) =>
+        prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)),
+      );
+      silentRefreshNextRef.current = true;
+      setRefreshKey((x) => x + 1);
+    }
 
     setReports((prev) =>
       prev.map((r) =>
@@ -2532,6 +2698,12 @@ export default function MicroDashboard() {
     const selected = selectedReportObjects;
 
     if (!selected.length) return;
+    if (selected.some(isSys)) {
+      toast.error(
+        "SYS uses its dedicated signature workflow. Corrections are not enabled for SYS.",
+      );
+      return;
+    }
 
     const hasBlockedStatus = selected.some((r) =>
       isCorrectionFlowStatus(String(r.status)),
@@ -2622,8 +2794,8 @@ export default function MicroDashboard() {
       s.includes("UNDER_DRAFT_REVIEW")
     );
   }
-  const selectedHasCorrectionLockedStatus = selectedReportObjects.some((r) =>
-    isCorrectionFlowStatus(String(r.status)),
+  const selectedHasCorrectionLockedStatus = selectedReportObjects.some(
+    (r) => isSys(r) || isCorrectionFlowStatus(String(r.status)),
   );
 
   function getApeReportTab(parentId: string): ApeReportTab {
@@ -3323,6 +3495,9 @@ export default function MicroDashboard() {
   page-break-inside: auto !important;
 }
 
+      #bulk-print-root .sys-bulk-page { min-height: 0 !important; height: auto !important; }
+      #bulk-print-root .sys-sheet { position: static !important; width: 100% !important; min-height: 0 !important; margin: 0 !important; padding: 0 4mm !important; box-shadow: none !important; border: none !important; }
+      #bulk-print-root .sys-sheet, #bulk-print-root .sys-sheet * { visibility: visible !important; }
       #bulk-print-root .report-page + .report-page {
         break-before: page;
         page-break-before: always;
@@ -3365,16 +3540,17 @@ export default function MicroDashboard() {
         )}
 
       {/* Header */}
-      <div className="mb-6 flex items-center justify-between gap-4">
-        <div>
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0 flex-[1_0_400px] max-w-full">
           <h1 className="text-2xl font-bold tracking-tight">Micro Dashboard</h1>
           <p className="text-sm text-slate-500">
-            Queue of Micro Mix , Micro Water and Sterility reports for micro
-            team.
+            Queue of Micro Mix, Micro Water, Sterility, APE and
+            <br />
+            System Suitability reports for micro team.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex shrink-0 flex-nowrap items-center gap-2 whitespace-nowrap">
           {ENABLE_BULK_STATUS && (
             <div className="relative">
               <button
@@ -3390,7 +3566,7 @@ export default function MicroDashboard() {
                   setBulkMenuOpen((o) => !o);
                 }}
                 className={classNames(
-                  "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm transition",
+                  "inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium shadow-sm transition",
                   selectedIds.length && selectedSameKindAndStatus
                     ? "bg-emerald-600 text-white hover:bg-emerald-700"
                     : "bg-slate-200 text-slate-500 cursor-not-allowed",
@@ -3458,9 +3634,13 @@ export default function MicroDashboard() {
                   openCorrectionMenu();
                 }
               }}
-              disabled={!selectedIds.length || printingBulk}
+              disabled={
+                !selectedIds.length ||
+                selectedReportObjects.some(isSys) ||
+                printingBulk
+              }
               className={classNames(
-                "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
+                "inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
                 selectedIds.length && !selectedHasCorrectionLockedStatus
                   ? "bg-amber-600 text-white hover:bg-amber-700"
                   : "bg-slate-200 text-slate-500",
@@ -3475,7 +3655,7 @@ export default function MicroDashboard() {
             onClick={handlePrintSelected}
             disabled={!selectedIds.length || printingBulk}
             className={classNames(
-              "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
+              "inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
               selectedIds.length
                 ? "bg-indigo-600 text-white hover:bg-indigo-700"
                 : "bg-slate-200 text-slate-500",
@@ -3487,6 +3667,19 @@ export default function MicroDashboard() {
               : `Print selected (${selectedIds.length})`}
           </button>
 
+          {formFilter === "SYS" && (
+            <button
+              type="button"
+              className="inline-flex shrink-0 items-center whitespace-nowrap rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700"
+              onClick={() =>
+                navigate(
+                  `/reports/system-suitability/new?returnTo=${encodeURIComponent("/microDashboard?form=SYS")}`,
+                )
+              }
+            >
+              + Create reports
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -3495,7 +3688,7 @@ export default function MicroDashboard() {
               setRefreshKey((x) => x + 1);
             }}
             disabled={refreshing}
-            className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium shadow-sm hover:bg-slate-50 disabled:opacity-60"
+            className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3 py-2 text-sm font-medium shadow-sm hover:bg-slate-50 disabled:opacity-60"
           >
             {refreshing ? <SpinnerDark /> : "↻"}
             {refreshing ? "Refreshing..." : "Refresh"}
@@ -3506,34 +3699,36 @@ export default function MicroDashboard() {
       {/* Form Type filter */}
       <div className="mb-3 border-b border-slate-200">
         <nav className="-mb-px flex gap-6 text-sm">
-          {(["ALL", "MICRO", "MICRO_WATER", "STERILITY", "APE"] as const).map(
-            (ft) => {
-              const isActive = formFilter === ft;
-              return (
-                <button
-                  key={ft}
-                  type="button"
-                  onClick={() => setFormFilter(ft)}
-                  className={classNames(
-                    "pb-2 border-b-2 text-sm font-medium",
-                    isActive
-                      ? "border-blue-600 text-blue-600"
-                      : "border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300",
-                  )}
-                >
-                  {ft === "ALL"
-                    ? "All"
-                    : ft === "MICRO"
-                      ? "Micro"
-                      : ft === "STERILITY"
-                        ? "Sterility"
-                        : ft === "APE"
-                          ? "APE"
+          {(
+            ["ALL", "MICRO", "MICRO_WATER", "STERILITY", "APE", "SYS"] as const
+          ).map((ft) => {
+            const isActive = formFilter === ft;
+            return (
+              <button
+                key={ft}
+                type="button"
+                onClick={() => setFormFilter(ft)}
+                className={classNames(
+                  "pb-2 border-b-2 text-sm font-medium",
+                  isActive
+                    ? "border-blue-600 text-blue-600"
+                    : "border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300",
+                )}
+              >
+                {ft === "ALL"
+                  ? "All"
+                  : ft === "MICRO"
+                    ? "Micro"
+                    : ft === "STERILITY"
+                      ? "Sterility"
+                      : ft === "APE"
+                        ? "APE"
+                        : ft === "SYS"
+                          ? "SYS"
                           : "Micro Water"}
-                </button>
-              );
-            },
-          )}
+              </button>
+            );
+          })}
         </nav>
       </div>
 
@@ -3988,7 +4183,9 @@ export default function MicroDashboard() {
                         r.status === "PRELIMINARY_APPROVED");
 
                     const badgeClass =
-                      r.formType === "STERILITY" || r.formType === "APE"
+                      r.formType === "STERILITY" ||
+                      r.formType === "APE" ||
+                      isSys(r)
                         ? (STERILITY_STATUS_COLORS[
                             r.status as SterilityReportStatus
                           ] ??
@@ -4286,7 +4483,7 @@ export default function MicroDashboard() {
           }}
         >
           <div className="h-[90vh] max-h-[90vh] w-full max-w-5xl overflow-hidden rounded-2xl bg-white shadow-xl flex flex-col">
-            <div className="sticky top-0 z-10 relative flex items-center justify-between border-b bg-white px-6 py-4">
+            <div className="sticky top-0 z-10 flex items-center justify-between border-b bg-white px-6 py-4">
               <h2 className="text-lg font-semibold">
                 Report ({displayReportNo(selectedReport)})
               </h2>
@@ -4323,7 +4520,11 @@ export default function MicroDashboard() {
               <div className="flex items-center gap-2">
                 {/* Print this report */}
                 <button
-                  disabled={printingSingle}
+                  disabled={
+                    printingSingle ||
+                    (isSys(selectedReport) &&
+                      selectedViewPane === "ATTACHMENTS")
+                  }
                   className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
                   onClick={() => {
                     if (printingSingle) return;
@@ -4467,7 +4668,16 @@ export default function MicroDashboard() {
             </div>
 
             <div className="flex-1 overflow-y-auto px-6 py-4 min-h-0">
-              {selectedReport.formType === "MICRO_MIX" ? (
+              {isSys(selectedReport) ? (
+                <SystemSuitabilityWorkspaceReport
+                  key={selectedReport.id}
+                  id={selectedReport.id}
+                  version={selectedReport.version}
+                  pane={selectedViewPane}
+                  mode="VIEW"
+                  onChanged={handleWorkspaceReportChanged}
+                />
+              ) : selectedReport.formType === "MICRO_MIX" ? (
                 <MicroMixReportFormView
                   report={selectedReport}
                   onClose={() => setSelectedReport(null)}
@@ -4555,6 +4765,7 @@ export default function MicroDashboard() {
         correctionKinds={workspaceCorrectionKinds}
         onClose={() => {
           setWorkspaceOpen(false);
+          setWorkspaceSysSnapshots([]);
           setWorkspaceIds([]);
           setWorkspaceActiveId(null);
           setWorkspaceCorrectionKinds([]);
@@ -4566,5 +4777,3 @@ export default function MicroDashboard() {
     </div>
   );
 }
-
-

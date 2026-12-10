@@ -66,6 +66,32 @@ function allowedTypesForRole(role: string | null): ReportType[] {
         : ['CHEMISTRY', 'MICRO', 'MICRO_WATER', 'STERILITY', 'APE', 'COA'];
 }
 
+// SYS attachments belong exclusively to the guarded System Suitability viewer.
+// Never classify an unknown report type as MICRO.
+function legacyMicroReportType(
+  report:
+    | {
+        formType: string;
+        reportType?: string | null;
+      }
+    | null
+    | undefined,
+): ReportType | null {
+  if (!report || report.reportType === 'SYSTEM_SUITABILITY_REPORT') return null;
+  switch (report.formType) {
+    case 'MICRO_MIX':
+      return 'MICRO';
+    case 'MICRO_MIX_WATER':
+      return 'MICRO_WATER';
+    case 'STERILITY':
+      return 'STERILITY';
+    case 'APE':
+      return 'APE';
+    default:
+      return null;
+  }
+}
+
 @Injectable()
 export class AttachmentsGlobalService {
   constructor(
@@ -94,8 +120,6 @@ export class AttachmentsGlobalService {
     const chemWhere =
       userRole === 'CLIENT' ? { report: { clientCode: userClientCode } } : {};
 
-
-
     const canSeeMicro = userRole !== 'CHEMISTRY';
     const canSeeChem = userRole !== 'MICRO';
 
@@ -103,7 +127,11 @@ export class AttachmentsGlobalService {
       ...(reportWhere as any),
       report: {
         ...(reportWhere as any)?.report,
-        formType: { in: ['MICRO_MIX', 'MICRO_MIX_WATER', 'STERILITY', 'APE'] }, // ✅ filter by report.formType
+        formType: { in: ['MICRO_MIX', 'MICRO_MIX_WATER', 'STERILITY', 'APE'] },
+        OR: [
+          { reportType: null },
+          { reportType: { not: 'SYSTEM_SUITABILITY_REPORT' } },
+        ],
       },
     };
 
@@ -291,32 +319,26 @@ export class AttachmentsGlobalService {
 
     const allowed = allowedTypesForRole(userRole);
 
-    // ✅ MICRO
+    // SYS and unknown report types cannot be downloaded via global Results.
     const micro = await this.prisma.attachment.findUnique({
       where: { id },
       select: {
         id: true,
-        report: { select: { clientCode: true, formType: true } },
+        report: {
+          select: { clientCode: true, formType: true, reportType: true },
+        },
       },
     });
 
     if (micro) {
-      // CLIENT ownership check
-      if (userRole === 'CLIENT' && micro.report?.clientCode !== userClientCode)
+      const rt = legacyMicroReportType(micro.report);
+      if (!rt || !allowed.includes(rt)) return null;
+      if (
+        userRole === 'CLIENT' &&
+        (!userClientCode || micro.report?.clientCode !== userClientCode)
+      ) {
         return null;
-
-      // ✅ role-based type check
-      const rt: ReportType =
-        micro.report?.formType === 'MICRO_MIX_WATER'
-          ? 'MICRO_WATER'
-          : micro.report?.formType === 'STERILITY'
-            ? 'STERILITY'
-            : micro.report?.formType === 'APE'
-              ? 'APE'
-              : 'MICRO';
-
-      if (!allowed.includes(rt)) return null;
-
+      }
       return this.micro.stream(id);
     }
     // ✅ CHEM
@@ -412,6 +434,10 @@ export class AttachmentsGlobalService {
       report: {
         ...(userRole === 'CLIENT' ? { clientCode: userClientCode } : {}),
         formType: { in: ['MICRO_MIX', 'MICRO_MIX_WATER', 'STERILITY', 'APE'] },
+        OR: [
+          { reportType: null },
+          { reportType: { not: 'SYSTEM_SUITABILITY_REPORT' } },
+        ],
       },
       createdAt: { gt: since },
     };
@@ -457,10 +483,18 @@ export class AttachmentsGlobalService {
 
     const micro = await this.prisma.attachment.findUnique({
       where: { id },
-      select: { id: true },
+      select: {
+        id: true,
+        report: { select: { formType: true, reportType: true } },
+      },
     });
 
     if (micro) {
+      if (!legacyMicroReportType(micro.report)) {
+        throw new ForbiddenException(
+          'Attachment cannot be deleted through global Results',
+        );
+      }
       return this.micro.remove(id);
     }
 

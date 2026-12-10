@@ -5,6 +5,7 @@ import {
   ForbiddenException,
   NotFoundException,
   ConflictException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import {
   AttachmentKind,
@@ -14,6 +15,9 @@ import {
   FormType,
   ReportType,
   $Enums,
+  SystemSuitabilityChapter,
+  SystemSuitabilityChapter as Chapter,
+  SystemSuitabilityResult as Result,
 } from '@prisma/client';
 
 import { ReportsGateway } from './reports.gateway';
@@ -26,7 +30,10 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import { AttachmentsService } from 'src/attachments/attachments.service';
 import { ReportNotificationsService } from 'src/notifications/report-notifications.service';
-import { DashboardReportSyncService } from 'src/dashboards/dashboard-report-sync.service';
+import {
+  DashboardReportSyncService,
+  syncSystemSuitabilityDashboard,
+} from 'src/dashboards/dashboard-report-sync.service';
 import { WorkflowReminderService } from 'src/notifications/workflow-reminder.service';
 
 // ----------------------------
@@ -1356,6 +1363,7 @@ export class ReportsService {
       if (!parent) {
         throw new BadRequestException('Parent APE report not found');
       }
+      this.assertLegacyReport(parent);
     }
     const clientCode =
       String(body.clientCode ?? '').trim() ||
@@ -1533,6 +1541,13 @@ export class ReportsService {
     // guard
     const reportType: ReportType | undefined = body?.reportType;
 
+    if (
+      reportType === ReportType.SYSTEM_SUITABILITY_REPORT ||
+      body?.formType === FormType.SYSTEM_SUITABILITY
+    )
+      throw new BadRequestException(
+        'Use the dedicated System Suitability endpoint',
+      );
     if (reportType) {
       return this.createLabReportDraft(user, body);
     }
@@ -1545,7 +1560,7 @@ export class ReportsService {
     const formType: FormType = body?.formType;
     if (!formType) throw new BadRequestException('formType is required');
 
-    const relationKey = DETAILS_RELATION[formType]; // e.g. "microMix"
+    const relationKey = DETAILS_RELATION[formType as MicroFormType]; // e.g. "microMix"
     if (!relationKey)
       throw new BadRequestException(`Unsupported formType: ${formType}`);
 
@@ -1605,7 +1620,7 @@ export class ReportsService {
       },
     } as const;
 
-    const footerDefaults = FOOTER_BY_FORM_TYPE[formType];
+    const footerDefaults = FOOTER_BY_FORM_TYPE[formType as MicroFormType];
 
     const created = await this.prisma.report.create({
       data: {
@@ -1697,6 +1712,7 @@ export class ReportsService {
     if (!r) {
       throw new NotFoundException('Report not found');
     }
+    this.assertLegacyReport(r);
 
     const flat = flattenReport(r);
 
@@ -1799,6 +1815,14 @@ export class ReportsService {
       },
     });
     if (!current) throw new NotFoundException('Report not found');
+    this.assertLegacyReport(current);
+    if (
+      patchIn?.formType === FormType.SYSTEM_SUITABILITY ||
+      patchIn?.reportType === ReportType.SYSTEM_SUITABILITY_REPORT
+    )
+      throw new BadRequestException(
+        'Cannot change a legacy report to System Suitability',
+      );
 
     if (current.reportType) {
       return this.updateLabReportDraft(user, id, current, patchIn);
@@ -2442,6 +2466,7 @@ export class ReportsService {
       },
     });
     if (!current) throw new NotFoundException('Report not found');
+    this.assertLegacyReport(current);
 
     const prevStatus = current.status;
 
@@ -2701,6 +2726,7 @@ export class ReportsService {
 
   async findAll() {
     const rows = await this.prisma.report.findMany({
+      where: { formType: { not: FormType.SYSTEM_SUITABILITY } },
       orderBy: { createdAt: 'desc' },
       include: {
         microMix: true,
@@ -2780,6 +2806,7 @@ export class ReportsService {
       },
     });
     if (!report) throw new NotFoundException('Report not found');
+    this.assertLegacyReport(report);
 
     const mayRequest = [
       'FRONTDESK',
@@ -2873,6 +2900,7 @@ export class ReportsService {
       },
     });
     if (!report) throw new NotFoundException('Report not found');
+    this.assertLegacyReport(report);
     const d = pickDetails(report);
     return this._getCorrectionsArray(d);
   }
@@ -2893,6 +2921,7 @@ export class ReportsService {
       },
     });
     if (!report) throw new NotFoundException('Report not found');
+    this.assertLegacyReport(report);
 
     const d = pickDetails(report) || { corrections: [] };
     const arr = this._getCorrectionsArray(d);
@@ -3036,6 +3065,7 @@ export class ReportsService {
       where: { id },
     });
     if (!report) throw new NotFoundException('Report not found');
+    this.assertLegacyReport(report);
     return report;
   }
 
@@ -3052,6 +3082,7 @@ export class ReportsService {
       meta?: Record<string, any>;
     },
   ) {
+    await this.findReportOrThrow(user, id);
     const attachment = await this.attachments.create({
       reportId: id,
       file,
@@ -3071,6 +3102,1067 @@ export class ReportsService {
 
   // reports.service.ts
   async listAttachments(id: string) {
+    await this.findReportOrThrow(null, id);
     return this.attachments.listForReport(id);
+  }
+
+  private assertLegacyReport(report: {
+    formType: FormType;
+    reportType?: ReportType | null;
+  }) {
+    if (
+      report.formType === FormType.SYSTEM_SUITABILITY ||
+      report.reportType === ReportType.SYSTEM_SUITABILITY_REPORT
+    ) {
+      throw new NotFoundException(
+        'Use the dedicated System Suitability endpoint',
+      );
+    }
+  }
+
+  private suitabilityActor(
+    user: { userId: string; role: UserRole },
+    ip?: string,
+  ): Actor {
+    if (!user?.userId || !user?.role)
+      throw new UnauthorizedException('Missing authenticated user');
+    return { id: user.userId, role: user.role, ipAddress: ip };
+  }
+
+  private get suitability() {
+    return new SystemSuitabilityService(this.prisma, this.esign);
+  }
+
+  suitabilitySources(
+    user: { userId: string; role: UserRole },
+    q: unknown,
+    page: unknown,
+    ip?: string,
+  ) {
+    return this.suitability.sources(this.suitabilityActor(user, ip), q, page);
+  }
+  suitabilitySource(
+    user: { userId: string; role: UserRole },
+    id: string,
+    ip?: string,
+  ) {
+    return this.suitability.source(this.suitabilityActor(user, ip), id);
+  }
+  suitabilityList(
+    user: { userId: string; role: UserRole },
+    q: unknown,
+    page: unknown,
+    ip?: string,
+  ) {
+    return this.suitability.list(this.suitabilityActor(user, ip), q, page);
+  }
+  suitabilityGet(
+    user: { userId: string; role: UserRole },
+    id: string,
+    ip?: string,
+  ) {
+    return this.suitability.get(this.suitabilityActor(user, ip), id);
+  }
+  async suitabilityAttachments(
+    user: { userId: string; role: UserRole },
+    id: string,
+    ip?: string,
+  ) {
+    // Reuse the same authenticated, active lab-role check as the SYS report read.
+    await this.suitability.get(this.suitabilityActor(user, ip), id);
+    return this.prisma.attachment.findMany({
+      where: {
+        reportId: id,
+        deletedAt: null,
+        ...(user.role === UserRole.SYSTEMADMIN
+          ? {}
+          : { visibility: { in: ['ALL', 'LAB_ONLY'] } }),
+      },
+      select: { id: true, filename: true, kind: true, createdAt: true },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async suitabilityAttachmentFile(
+    user: { userId: string; role: UserRole },
+    id: string,
+    attachmentId: string,
+    ip?: string,
+  ) {
+    await this.suitability.get(this.suitabilityActor(user, ip), id);
+    return this.attachments.streamSystemSuitability(id, attachmentId, user);
+  }
+
+  suitabilityCreate(
+    user: { userId: string; role: UserRole },
+    body: unknown,
+    ip?: string,
+  ) {
+    return this.suitability.create(this.suitabilityActor(user, ip), body);
+  }
+  suitabilityCreateBatch(
+    user: { userId: string; role: UserRole },
+    body: unknown,
+    ip?: string,
+  ) {
+    return this.suitability.createBatch(this.suitabilityActor(user, ip), body);
+  }
+  suitabilityUpdate(
+    user: { userId: string; role: UserRole },
+    id: string,
+    body: unknown,
+    ip?: string,
+  ) {
+    return this.suitability.update(this.suitabilityActor(user, ip), id, body);
+  }
+  suitabilitySign(
+    user: { userId: string; role: UserRole },
+    id: string,
+    body: unknown,
+    ip?: string,
+  ) {
+    return this.suitability.sign(this.suitabilityActor(user, ip), id, body);
+  }
+}
+
+// Dedicated System Suitability implementation (isolated from legacy workflows).
+type Actor = { id: string; role: UserRole; ipAddress?: string };
+const READ_ROLES: readonly UserRole[] = [
+  UserRole.SYSTEMADMIN,
+  UserRole.ADMIN,
+  UserRole.MICRO,
+  UserRole.MC,
+  UserRole.QA,
+];
+const WRITE_ROLES: readonly UserRole[] = [
+  UserRole.SYSTEMADMIN,
+  UserRole.ADMIN,
+  UserRole.MICRO,
+  UserRole.MC,
+];
+type SuitabilityTemplate = {
+  testReference: string;
+  sop: string;
+  organisms: readonly (readonly [string, string])[];
+};
+
+type SuitabilityOrganismRow = {
+  key: string;
+  microorganism: string;
+  sampleDilution: string;
+  inoculumLevel: string;
+  positiveControl: string;
+  negativeControl: string;
+  result: string;
+};
+
+const TEMPLATES: Readonly<Record<Chapter, SuitabilityTemplate>> = {
+  [Chapter.USP_60]: {
+    testReference: 'USP <60>',
+    sop: 'OM 42',
+    organisms: [
+      ['B_CEP', 'Burkholderia cepacia'],
+      ['B_MULT', 'Burkholderia multivorans'],
+      ['P_AER', 'Pseudomonas aeruginosa'],
+      ['S_AUR', 'Staphylococcus aureus'],
+    ],
+  },
+  [Chapter.USP_61]: {
+    testReference: 'USP <61> / <62>',
+    sop: 'OM 22E',
+    organisms: [
+      ['S_AUR', 'Staphylococcus aureus'],
+      ['P_AER', 'Pseudomonas aeruginosa'],
+      ['B_SUB', 'Bacillus subtilis'],
+      ['A_NIG', 'Aspergillus niger'],
+      ['C_ALB', 'Candida albicans'],
+    ],
+  },
+  [Chapter.USP_62]: {
+    testReference: 'USP <61> / <62>',
+    sop: 'OM 22E',
+    organisms: [
+      ['E_COLI', 'Escherichia coli'],
+      ['S_AUR', 'Staphylococcus aureus'],
+      ['P_AER', 'Pseudomonas aeruginosa'],
+      ['SALM', 'Salmonella typhimurium'],
+    ],
+  },
+} as const;
+
+namespace V {
+  export function object(v: unknown): Record<string, unknown> {
+    if (!v || typeof v !== 'object' || Array.isArray(v))
+      throw new BadRequestException('Expected an object');
+    return v as Record<string, unknown>;
+  }
+  export function str(v: unknown, label: string, max = 120): string {
+    if (typeof v !== 'string' || v.length > max)
+      throw new BadRequestException(`Invalid ${label}`);
+    return v.trim();
+  }
+  export function id(v: unknown, label: string) {
+    const s = str(v, label, 128);
+    if (!s) throw new BadRequestException(`${label} required`);
+    return s;
+  }
+  export function chapter(v: unknown): Chapter {
+    if (typeof v !== 'string' || !Object.values(Chapter).includes(v as Chapter))
+      throw new BadRequestException('Invalid USP chapter');
+    return v as Chapter;
+  }
+  export function date(v: unknown, label: string): Date | null {
+    if (v === null || v === '') return null;
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v))
+      throw new BadRequestException(`Invalid ${label}`);
+    const d = new Date(`${v}T00:00:00.000Z`);
+    if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0, 10) !== v)
+      throw new BadRequestException(`Invalid ${label}`);
+    return d;
+  }
+  export function expectedVersion(v: unknown) {
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1)
+      throw new BadRequestException('Expected version required');
+    return v;
+  }
+  export function requestId(v: unknown) {
+    const s = id(v, 'requestId');
+    if (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+        s,
+      )
+    )
+      throw new BadRequestException('Invalid request ID');
+    return s;
+  }
+  export function paging(q: unknown, page: unknown) {
+    const search = q === undefined ? '' : str(q, 'search query', 200);
+    const p = page === undefined ? 1 : Number(page);
+    if (!Number.isInteger(p) || p < 1 || p > 10000)
+      throw new BadRequestException('Invalid page');
+    return { search, skip: (p - 1) * 25, take: 26 };
+  }
+  export function fields(body: Record<string, unknown>, c: Chapter) {
+    const template = TEMPLATES[c];
+    const testSopNo = str(body.testSopNo, 'SOP number');
+    if (!testSopNo) throw new BadRequestException('SOP number required');
+    const testReference = str(body.testReference, 'test reference');
+    if (!testReference)
+      throw new BadRequestException('Test reference required');
+    const dateTested = date(body.dateTested, 'date tested');
+    const dateCompleted = date(body.dateCompleted, 'date completed');
+    if (dateTested && dateCompleted && dateCompleted < dateTested)
+      throw new BadRequestException(
+        'Date completed cannot precede date tested',
+      );
+    const result = body.result === null ? null : body.result;
+    if (result !== null && result !== Result.PASS && result !== Result.FAIL)
+      throw new BadRequestException('Invalid overall result');
+    if (
+      !Array.isArray(body.organisms) ||
+      body.organisms.length !== template.organisms.length
+    )
+      throw new BadRequestException('Invalid organism rows');
+    const supplied = new Map<string, Record<string, unknown>>();
+    for (const raw of body.organisms) {
+      const r = object(raw);
+      const key = id(r.key, 'organism key');
+      if (supplied.has(key))
+        throw new BadRequestException('Duplicate organism row');
+      supplied.set(key, r);
+    }
+    const organisms = template.organisms.map<SuitabilityOrganismRow>(
+      ([key, microorganism]) => {
+        const r = supplied.get(key);
+        if (!r) throw new BadRequestException(`Missing organism ${key}`);
+        const sampleDilution = str(r.sampleDilution, 'sample dilution');
+        const inoculumLevel = str(r.inoculumLevel, 'inoculum level');
+        if (
+          r.microorganism !== microorganism ||
+          sampleDilution !== '1:10' ||
+          !['≤100 CFU', '≤100CFU'].includes(inoculumLevel)
+        )
+          throw new BadRequestException(
+            'Fixed microorganism, dilution or inoculum mismatch',
+          );
+        const positiveControl = str(r.positiveControl, 'positive control');
+        const negativeControl = str(r.negativeControl, 'negative control');
+        const result = str(r.result, 'organism result');
+        if (!['', '(+)', '(-)', 'N/A'].includes(negativeControl))
+          throw new BadRequestException('Invalid negative control');
+        if (c !== Chapter.USP_61) {
+          if (
+            !['', '(+)', '(-)', 'Inhibitory (-)', 'N/A'].includes(
+              positiveControl,
+            )
+          )
+            throw new BadRequestException('Invalid positive control');
+          if (!['', 'GROWTH', 'NO GROWTH', 'N/A'].includes(result))
+            throw new BadRequestException('Invalid qualitative result');
+        } else if (
+          positiveControl &&
+          !/^\d+$/.test(positiveControl) &&
+          positiveControl !== 'N/A'
+        )
+          throw new BadRequestException(
+            'USP 61 positive control must be a nonnegative whole count or N/A',
+          );
+        return {
+          key,
+          microorganism,
+          sampleDilution: '1:10',
+          inoculumLevel: '≤100 CFU',
+          positiveControl,
+          negativeControl,
+          result,
+        };
+      },
+    );
+    return {
+      testSopNo,
+      testReference,
+      dateTested,
+      dateCompleted,
+      result,
+      organisms,
+      comments: str(body.comments, 'comments', 5000),
+    };
+  }
+}
+const sourceDetails = {
+  select: { client: true, description: true, lotNo: true },
+} as const;
+const SOURCE_INCLUDE = {
+  microMix: sourceDetails,
+  microMixWater: sourceDetails,
+  sterility: sourceDetails,
+  ape: sourceDetails,
+  apeValidationReport: sourceDetails,
+  apeReport: sourceDetails,
+} satisfies Prisma.ReportInclude;
+const ELIGIBLE: Prisma.ReportWhereInput = {
+  formType: {
+    in: [
+      FormType.MICRO_MIX,
+      FormType.MICRO_MIX_WATER,
+      FormType.STERILITY,
+      FormType.APE,
+    ],
+  },
+  status: {
+    notIn: [
+      ReportStatus.DRAFT,
+      ReportStatus.UNDER_DRAFT_REVIEW,
+      ReportStatus.VOID,
+    ],
+  },
+  OR: [
+    { reportType: null },
+    {
+      reportType: {
+        in: [ReportType.APE_VALIDATION_REPORT, ReportType.APE_REPORT],
+      },
+    },
+  ],
+};
+const OWN: Prisma.ReportWhereInput = {
+  formType: FormType.SYSTEM_SUITABILITY,
+  reportType: ReportType.SYSTEM_SUITABILITY_REPORT,
+};
+const OWN_INCLUDE = { systemSuitability: true } satisfies Prisma.ReportInclude;
+type SourceRow = Prisma.ReportGetPayload<{ include: typeof SOURCE_INCLUDE }>;
+type OwnRow = Prisma.ReportGetPayload<{ include: typeof OWN_INCLUDE }>;
+function sourceDto(r: SourceRow) {
+  const d =
+    r.reportType === ReportType.APE_VALIDATION_REPORT
+      ? r.apeValidationReport
+      : r.reportType === ReportType.APE_REPORT
+        ? r.apeReport
+        : r.formType === FormType.MICRO_MIX
+          ? r.microMix
+          : r.formType === FormType.MICRO_MIX_WATER
+            ? r.microMixWater
+            : r.formType === FormType.STERILITY
+              ? r.sterility
+              : r.ape;
+  return {
+    id: r.id,
+    formNumber: r.formNumber,
+    reportNumber: r.reportNumber,
+    formType: r.formType,
+    reportType: r.reportType,
+    status: r.status,
+    clientCode: r.clientCode,
+    client: d?.client ?? null,
+    description: d?.description ?? null,
+    lotNo: d?.lotNo ?? null,
+  };
+}
+function ownDto(r: OwnRow) {
+  const d = r.systemSuitability;
+  if (!d) throw new NotFoundException('System Suitability details not found');
+  return {
+    id: r.id,
+    formNumber: r.formNumber,
+    reportNumber: d.sysLoginNumber ?? r.reportNumber,
+    parentReportId: d.sourceReportId,
+    sourceFormNumber: d.sourceFormNumber,
+    sourceReportNumber: d.sourceReportNumber,
+    chapter: d.chapter,
+    client: d.client,
+    clientCode: r.clientCode,
+    description: d.description,
+    lotNo: d.lotNo,
+    testReference: d.testReference,
+    testSopNo: d.testSopNo,
+    dateTested: d.dateTested,
+    dateCompleted: d.dateCompleted,
+    result: d.result,
+    organisms: d.organisms,
+    comments: d.comments,
+    status: r.status,
+    version: r.version,
+    lockedAt: r.lockedAt,
+    testedBy: d.testedBy,
+    testedDate: d.testedDate,
+    reviewedBy: d.reviewedBy,
+    reviewedDate: d.reviewedDate,
+  };
+}
+function searchWhere(q: string): Prisma.ReportWhereInput {
+  if (!q) return {};
+  const s = { contains: q, mode: 'insensitive' as const };
+  const detail = { OR: [{ client: s }, { description: s }, { lotNo: s }] };
+  return {
+    OR: [
+      { formNumber: s },
+      { reportNumber: s },
+      { clientCode: s },
+      { microMix: { is: detail } },
+      { microMixWater: { is: detail } },
+      { sterility: { is: detail } },
+      { ape: { is: detail } },
+      { apeValidationReport: { is: detail } },
+      { apeReport: { is: detail } },
+    ],
+  };
+}
+function yearNY() {
+  return Number(
+    new Intl.DateTimeFormat('en-US', {
+      year: 'numeric',
+      timeZone: 'America/New_York',
+    }).format(new Date()),
+  );
+}
+class SystemSuitabilityService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly esign: ESignService,
+  ) {}
+  private async authorize(actor: Actor, write = false) {
+    if (!(write ? WRITE_ROLES : READ_ROLES).includes(actor.role))
+      throw new ForbiddenException('Access denied');
+    const user = await this.prisma.user.findUnique({
+      where: { id: actor.id },
+      select: { active: true, role: true },
+    });
+    if (!user?.active)
+      throw new UnauthorizedException('Inactive or unknown actor');
+    // Fail closed. If your common-account strategy authorizes actingAs roles, replace
+    // this comparison with your existing server-side membership/effective-role validator.
+    if (user.role !== actor.role)
+      throw new ForbiddenException('Actor role does not match active user');
+  }
+  private async findSource(db: Prisma.TransactionClient, id: string) {
+    const r = await db.report.findFirst({
+      where: { AND: [ELIGIBLE, { id }] },
+      include: SOURCE_INCLUDE,
+    });
+    if (!r) throw new NotFoundException('Eligible source report not found');
+    const dto = sourceDto(r);
+    return dto;
+  }
+  async sources(actor: Actor, q: unknown, page: unknown) {
+    await this.authorize(actor);
+    const { search, skip, take } = V.paging(q, page);
+    const rows = await this.prisma.report.findMany({
+      where: { AND: [ELIGIBLE, searchWhere(search)] },
+      include: SOURCE_INCLUDE,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      skip,
+      take,
+    });
+    return {
+      items: rows.slice(0, 25).map(sourceDto),
+      hasMore: rows.length > 25,
+    };
+  }
+  async source(actor: Actor, id: string) {
+    await this.authorize(actor);
+    return this.findSource(this.prisma, V.id(id, 'source report ID'));
+  }
+  async list(actor: Actor, q: unknown, page: unknown) {
+    await this.authorize(actor);
+    const { search, skip, take } = V.paging(q, page);
+    const s = { contains: search, mode: 'insensitive' as const };
+    const searchClause: Prisma.ReportWhereInput = search
+      ? {
+          OR: [
+            { formNumber: s },
+            { reportNumber: s },
+            { clientCode: s },
+            {
+              systemSuitability: {
+                is: {
+                  OR: [
+                    { client: s },
+                    { description: s },
+                    { lotNo: s },
+                    { sourceFormNumber: s },
+                    { sourceReportNumber: s },
+                    { sysLoginNumber: s },
+                  ],
+                },
+              },
+            },
+          ],
+        }
+      : {};
+    const rows = await this.prisma.report.findMany({
+      where: {
+        AND: [OWN, searchClause, { systemSuitability: { isNot: null } }],
+      },
+      include: OWN_INCLUDE,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      skip,
+      take,
+    });
+    return { items: rows.slice(0, 25).map(ownDto), hasMore: rows.length > 25 };
+  }
+  async get(actor: Actor, id: string) {
+    await this.authorize(actor);
+    const r = await this.prisma.report.findFirst({
+      where: { AND: [OWN, { id: V.id(id, 'report ID') }] },
+      include: OWN_INCLUDE,
+    });
+    if (!r) throw new NotFoundException('Report not found');
+    return ownDto(r);
+  }
+  private async findRequest(
+    db: Prisma.TransactionClient,
+    requestId: string,
+    actor: Actor,
+    sourceReportId: string,
+    chapter: SystemSuitabilityChapter,
+  ) {
+    const d = await db.systemSuitabilityReportDetails.findUnique({
+      where: { requestId },
+      include: { report: { include: OWN_INCLUDE } },
+    });
+    if (!d) return null;
+    if (
+      d.report.createdBy !== actor.id ||
+      d.sourceReportId !== sourceReportId ||
+      d.chapter !== chapter
+    )
+      throw new ConflictException('Request ID already used');
+    return ownDto(d.report);
+  }
+  private async lockSource(
+    tx: Prisma.TransactionClient,
+    sourceReportId: string,
+  ) {
+    // Serialize single and batch creation for the same source.
+    const lockedSource = await tx.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "Report" WHERE "id" = ${sourceReportId} FOR UPDATE
+    `;
+    if (!lockedSource.length)
+      throw new NotFoundException('Source report not found');
+  }
+
+  // Caller must hold the source row lock, in the same transaction.
+  private async createLocked(
+    tx: Prisma.TransactionClient,
+    actor: Actor,
+    sourceReportId: string,
+    chapter: Chapter,
+    requestId: string,
+    data: ReturnType<typeof V.fields>,
+  ): Promise<ReturnType<typeof ownDto>> {
+    const replay = await this.findRequest(
+      tx,
+      requestId,
+      actor,
+      sourceReportId,
+      chapter,
+    );
+    if (replay) return replay;
+    const source = await this.findSource(tx, sourceReportId);
+    let group = await tx.systemSuitabilityLogin.findUnique({
+      where: { sourceReportId },
+    });
+    if (!group) {
+      // Preserve issued historical numbers. Never silently renumber signed or draft records.
+      const previous = await tx.systemSuitabilityReportDetails.findMany({
+        where: { sourceReportId },
+        select: {
+          sysLoginNumber: true,
+          report: { select: { reportNumber: true } },
+        },
+      });
+      let login: string;
+      if (previous.length) {
+        const numbers = new Set(
+          previous.map((p) => p.sysLoginNumber ?? p.report.reportNumber),
+        );
+        const original = [...numbers][0];
+        if (numbers.size !== 1 || !original || !/^SYS-\d{8}$/.test(original)) {
+          throw new ConflictException(
+            'This source has conflicting historical SYS numbers. QA must reconcile them before creating another report.',
+          );
+        }
+        login = original;
+      } else {
+        const year = yearNY();
+        const [seq] = await tx.$queryRaw<{ lastNumber: number }[]>`
+      INSERT INTO "SystemSuitabilitySequence" ("year","lastNumber") VALUES (${year},1)
+      ON CONFLICT ("year") DO UPDATE SET "lastNumber"="SystemSuitabilitySequence"."lastNumber"+1 RETURNING "lastNumber"
+    `;
+        if (!seq || seq.lastNumber > 9999)
+          throw new ConflictException(
+            'System Suitability yearly sequence exhausted',
+          );
+        login = `SYS-${year}${String(seq.lastNumber).padStart(4, '0')}`;
+        // Protect against a stale sequence in databases migrated from the previous implementation.
+        const collision = await tx.report.findFirst({
+          where: { OR: [{ formNumber: login }, { reportNumber: login }] },
+          select: { id: true },
+        });
+        if (collision)
+          throw new ConflictException(
+            'SYS sequence overlaps an existing login. Reconcile the sequence before retrying.',
+          );
+      }
+      group = await tx.systemSuitabilityLogin.create({
+        data: { sourceReportId, loginNumber: login },
+      });
+    }
+    const allocated = await tx.systemSuitabilityLogin.update({
+      where: { sourceReportId },
+      data: { lastReportIndex: { increment: 1 } },
+    });
+    const login = allocated.loginNumber;
+    // Report.formNumber and Report.reportNumber remain globally unique for legacy code.
+    // The public API and printed sheets display the shared SYS login instead.
+    const internalNumber = `${login}-${chapter.slice(4)}-${String(allocated.lastReportIndex).padStart(4, '0')}`;
+    const r = await tx.report.create({
+      data: {
+        formNumber: internalNumber,
+        reportNumber: internalNumber,
+        prefix: 'SYS',
+        formType: FormType.SYSTEM_SUITABILITY,
+        reportType: ReportType.SYSTEM_SUITABILITY_REPORT,
+        parentReportId: source.id,
+        status: ReportStatus.UNDER_TESTING_REVIEW,
+        clientCode: source.clientCode,
+        createdBy: actor.id,
+        updatedBy: actor.id,
+        ReportnumberAssignedAt: new Date(),
+        ReportnumberAssignedBy: actor.id,
+        systemSuitability: {
+          create: {
+            sourceReport: { connect: { id: source.id } },
+            loginGroup: { connect: { loginNumber: login } },
+            requestId,
+            chapter,
+            client: source.client,
+            description: source.description,
+            lotNo: source.lotNo,
+            sourceFormNumber: source.formNumber,
+            sourceReportNumber: source.reportNumber,
+            ...data,
+          },
+        },
+      },
+      include: OWN_INCLUDE,
+    });
+    await tx.auditTrail.create({
+      data: {
+        action: 'CREATE',
+        details: `Created System Suitability ${login} (${chapter}, ${internalNumber}) from ${source.formNumber}`,
+        entity: 'Report',
+        entityId: r.id,
+        userId: actor.id,
+        role: actor.role,
+        ipAddress: actor.ipAddress,
+        clientCode: r.clientCode,
+        formNumber: r.formNumber,
+        reportNumber: login,
+        formType: r.formType,
+        changes: {
+          sourceReportId: source.id,
+          chapter,
+          sysLoginNumber: login,
+          after: JSON.parse(JSON.stringify(ownDto(r))),
+        },
+      },
+    });
+    await syncSystemSuitabilityDashboard(tx, r);
+    return ownDto(r);
+  }
+
+  async create(actor: Actor, raw: unknown) {
+    await this.authorize(actor, true);
+    const body = V.object(raw);
+    const sourceReportId = V.id(body.sourceReportId, 'source report ID');
+    const chapter = V.chapter(body.chapter);
+    const requestId = V.requestId(body.requestId);
+    const data = V.fields(body, chapter);
+    const existing = await this.findRequest(
+      this.prisma,
+      requestId,
+      actor,
+      sourceReportId,
+      chapter,
+    );
+    if (existing) return existing;
+    try {
+      return await this.prisma.$transaction(
+        async (tx) => {
+          await this.lockSource(tx, sourceReportId);
+          return this.createLocked(
+            tx,
+            actor,
+            sourceReportId,
+            chapter,
+            requestId,
+            data,
+          );
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+      );
+    } catch (e) {
+      if (
+        e instanceof Prisma.PrismaClientKnownRequestError &&
+        e.code === 'P2002'
+      ) {
+        const replay = await this.findRequest(
+          this.prisma,
+          requestId,
+          actor,
+          sourceReportId,
+          chapter,
+        );
+        if (replay) return replay;
+        throw new ConflictException(
+          'Login number collision. Check yearly sequence before retrying.',
+        );
+      }
+      throw e;
+    }
+  }
+
+  async createBatch(actor: Actor, raw: unknown) {
+    await this.authorize(actor, true);
+    const body = V.object(raw);
+    const sourceReportId = V.id(body.sourceReportId, 'source report ID');
+    if (
+      !Array.isArray(body.reports) ||
+      body.reports.length < 1 ||
+      body.reports.length > 3
+    )
+      throw new BadRequestException('Select one to three USP chapters');
+    const chapters = new Set<Chapter>();
+    const requests = new Set<string>();
+    const entries = (body.reports as unknown[]).map((rawEntry) => {
+      const entry = V.object(rawEntry);
+      const chapter = V.chapter(entry.chapter);
+      const requestId = V.requestId(entry.requestId);
+      if (chapters.has(chapter) || requests.has(requestId))
+        throw new BadRequestException(
+          'Duplicate chapter or request ID in batch',
+        );
+      chapters.add(chapter);
+      requests.add(requestId);
+      const template = TEMPLATES[chapter];
+      // The server creates blank drafts. No client data or test observations are accepted here.
+      const data = V.fields(
+        {
+          testSopNo: template.sop,
+          testReference: template.testReference,
+          dateTested: null,
+          dateCompleted: null,
+          result: null,
+          comments: '',
+          organisms: template.organisms.map(([key, microorganism]) => ({
+            key,
+            microorganism,
+            sampleDilution: '1:10',
+            inoculumLevel: '≤100 CFU',
+            positiveControl: '',
+            negativeControl: '',
+            result: '',
+          })),
+        },
+        chapter,
+      );
+      return { chapter, requestId, data };
+    });
+    try {
+      const items = await this.prisma.$transaction(
+        async (tx) => {
+          await this.lockSource(tx, sourceReportId);
+          const results: ReturnType<typeof ownDto>[] = [];
+          for (const entry of entries) {
+            results.push(
+              await this.createLocked(
+                tx,
+                actor,
+                sourceReportId,
+                entry.chapter,
+                entry.requestId,
+                entry.data,
+              ),
+            );
+          }
+          return results;
+        },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+          timeout: 20000,
+        },
+      );
+      return { items };
+    } catch (e) {
+      if (
+        e instanceof Prisma.PrismaClientKnownRequestError &&
+        e.code === 'P2002'
+      ) {
+        const replays = await Promise.all(
+          entries.map(({ requestId, chapter }) =>
+            this.findRequest(
+              this.prisma,
+              requestId,
+              actor,
+              sourceReportId,
+              chapter,
+            ),
+          ),
+        );
+        const items = replays.filter(
+          (r): r is ReturnType<typeof ownDto> => r !== null,
+        );
+        if (items.length === entries.length) return { items };
+        throw new ConflictException(
+          'Batch not completed. Retry the same selection or check existing reports.',
+        );
+      }
+      throw e;
+    }
+  }
+  async update(actor: Actor, reportId: string, raw: unknown) {
+    await this.authorize(actor, true);
+    const id = V.id(reportId, 'report ID');
+    const body = V.object(raw);
+    const version = V.expectedVersion(body.expectedVersion);
+    return this.prisma.$transaction(async (tx) => {
+      const before = await tx.report.findFirst({
+        where: { AND: [OWN, { id }] },
+        include: OWN_INCLUDE,
+      });
+      if (!before?.systemSuitability)
+        throw new NotFoundException('Report not found');
+      if (
+        (before.status !== ReportStatus.DRAFT &&
+          before.status !== ReportStatus.UNDER_TESTING_REVIEW) ||
+        before.lockedAt ||
+        before.systemSuitability.testedBy ||
+        before.systemSuitability.reviewedBy
+      )
+        throw new ConflictException('Only unlocked draft reports are editable');
+      const data = V.fields(body, before.systemSuitability.chapter);
+      const result = await tx.report.updateMany({
+        where: {
+          AND: [OWN, { id, version, status: before.status, lockedAt: null }],
+        },
+        data: { version: { increment: 1 }, updatedBy: actor.id },
+      });
+      if (result.count !== 1)
+        throw new ConflictException('Report changed. Reload before saving.');
+      await tx.systemSuitabilityReportDetails.update({
+        where: { reportId: id },
+        data,
+      });
+      const after = await tx.report.findUniqueOrThrow({
+        where: { id },
+        include: OWN_INCLUDE,
+      });
+      await tx.auditTrail.create({
+        data: {
+          action: 'UPDATE',
+          details: `Updated System Suitability draft ${ownDto(after).reportNumber}`,
+          entity: 'Report',
+          entityId: id,
+          userId: actor.id,
+          role: actor.role,
+          ipAddress: actor.ipAddress,
+          clientCode: after.clientCode,
+          formNumber: after.formNumber,
+          reportNumber: ownDto(after).reportNumber,
+          formType: after.formType,
+          changes: {
+            before: JSON.parse(JSON.stringify(ownDto(before))),
+            after: JSON.parse(JSON.stringify(ownDto(after))),
+          },
+        },
+      });
+      await syncSystemSuitabilityDashboard(tx, after);
+      return ownDto(after);
+    });
+  }
+
+  async sign(actor: Actor, reportId: string, raw: unknown) {
+    await this.authorize(actor);
+    const id = V.id(reportId, 'report ID');
+    const body = V.object(raw);
+    const version = V.expectedVersion(body.expectedVersion);
+    const action = body.action;
+    if (action !== 'TESTED' && action !== 'REVIEWED')
+      throw new BadRequestException('Invalid signature action');
+    const testing = action === 'TESTED';
+    const roles: readonly UserRole[] = testing
+      ? WRITE_ROLES
+      : [UserRole.QA, UserRole.ADMIN, UserRole.SYSTEMADMIN];
+    if (!roles.includes(actor.role))
+      throw new ForbiddenException('Signature role not permitted');
+    const password = body.eSignPassword;
+    if (typeof password !== 'string' || !password || password.length > 1024)
+      throw new BadRequestException('Electronic signature password required');
+    await this.esign.verifyPassword(actor.id, password);
+    return this.prisma.$transaction(async (tx) => {
+      const before = await tx.report.findFirst({
+        where: { AND: [OWN, { id }] },
+        include: OWN_INCLUDE,
+      });
+      if (!before?.systemSuitability)
+        throw new NotFoundException('Report not found');
+      const d = before.systemSuitability;
+      const from = before.status;
+      const allowedFrom: readonly ReportStatus[] = testing
+        ? [ReportStatus.DRAFT, ReportStatus.UNDER_TESTING_REVIEW]
+        : [ReportStatus.UNDER_QA_FINAL_REVIEW, ReportStatus.UNDER_QA_REVIEW];
+      const to = testing ? ReportStatus.UNDER_QA_REVIEW : ReportStatus.APPROVED;
+      if (
+        !allowedFrom.includes(from) ||
+        before.version !== version ||
+        before.lockedAt ||
+        d.reviewedBy ||
+        (testing
+          ? !!d.testedBy
+          : !d.testedBy || !d.testedDate || !d.testedByUserId)
+      )
+        throw new ConflictException(
+          'Report is not eligible for this signature. Reload the report.',
+        );
+      if (!testing && d.testedByUserId === actor.id)
+        throw new ForbiddenException(
+          'The tester cannot review their own report',
+        );
+      const validated = V.fields(
+        {
+          ...d,
+          dateTested: d.dateTested?.toISOString().slice(0, 10) ?? null,
+          dateCompleted: d.dateCompleted?.toISOString().slice(0, 10) ?? null,
+        },
+        d.chapter,
+      );
+      if (
+        !validated.dateTested ||
+        !validated.dateCompleted ||
+        !validated.result ||
+        !validated.organisms.every(
+          (r) => r.positiveControl && r.negativeControl && r.result,
+        )
+      )
+        throw new BadRequestException(
+          'Complete all testing fields before signing',
+        );
+      const signer = await tx.user.findUnique({
+        where: { id: actor.id },
+        select: {
+          name: true,
+          userId: true,
+          email: true,
+          active: true,
+          role: true,
+        },
+      });
+      if (!signer?.active || signer.role !== actor.role)
+        throw new ForbiddenException('Signer is no longer authorized');
+      const name = signer.name?.trim() || signer.userId?.trim() || signer.email;
+      const now = new Date();
+      const changed = await tx.report.updateMany({
+        where: { AND: [OWN, { id, version, status: from, lockedAt: null }] },
+        data: {
+          status: to,
+          version: { increment: 1 },
+          updatedBy: actor.id,
+          ...(!testing ? { lockedAt: now } : {}),
+        },
+      });
+      if (changed.count !== 1)
+        throw new ConflictException('Report changed. Reload before signing');
+      await tx.systemSuitabilityReportDetails.update({
+        where: { reportId: id },
+        data: testing
+          ? { testedBy: name, testedByUserId: actor.id, testedDate: now }
+          : { reviewedBy: name, reviewedByUserId: actor.id, reviewedDate: now },
+      });
+      const reason = testing
+        ? 'Electronic signature: tested by'
+        : 'Electronic signature: reviewed by';
+      await tx.statusHistory.create({
+        data: {
+          reportId: id,
+          from,
+          to,
+          reason,
+          userId: actor.id,
+          role: actor.role,
+          ipAddress: actor.ipAddress,
+        },
+      });
+      const after = await tx.report.findUniqueOrThrow({
+        where: { id },
+        include: OWN_INCLUDE,
+      });
+      await tx.auditTrail.create({
+        data: {
+          action: 'SYSTEM_SUITABILITY_SIGNED',
+          details: reason,
+          entity: 'Report',
+          entityId: id,
+          userId: actor.id,
+          role: actor.role,
+          ipAddress: actor.ipAddress,
+          clientCode: after.clientCode,
+          formNumber: after.formNumber,
+          reportNumber: ownDto(after).reportNumber,
+          formType: after.formType,
+          changes: {
+            action,
+            from,
+            to,
+            signerName: name,
+            signedAt: now.toISOString(),
+            before: JSON.parse(JSON.stringify(ownDto(before))),
+            after: JSON.parse(JSON.stringify(ownDto(after))),
+          },
+        },
+      });
+      await syncSystemSuitabilityDashboard(tx, after);
+      return ownDto(after);
+    });
   }
 }
