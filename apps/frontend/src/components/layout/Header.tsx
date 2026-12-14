@@ -12,6 +12,8 @@ export default function Header() {
   const { pathname, search } = useLocation();
 
   const [loginBooksOpen, setLoginBooksOpen] = useState(false);
+  const loginBooksRef = useRef<HTMLDivElement | null>(null);
+  const loginBooksButtonRef = useRef<HTMLButtonElement | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
 
   const isReportRoute =
@@ -35,6 +37,7 @@ export default function Header() {
       { label: "Billing", path: "/billing" },
       { label: "User Management", path: "/manage-users" },
       { label: "Report Management", path: "/manage-reports" },
+      { label: "Login Books", path: "/login-books" },
       { label: "More", path: "/more" },
     ],
     CLIENT: [
@@ -53,38 +56,34 @@ export default function Header() {
       { label: "User Management", path: "/manage-users" },
       { label: "Report Management", path: "/manage-reports" },
       { label: "Support Tickets", path: "/supportTickets" },
+      { label: "Login Books", path: "/login-books" },
       { label: "More", path: "/more" },
     ],
     MICRO: [
       { label: "Home", path: "/microDashboard" },
       { label: "Reports", path: "/reports-dropdown" },
       { label: "Results", path: "/results" },
-      { label: "Login Book", path: "/microLoginBook" },
-      { label: "Ape Login", path: "/apeLoginBook" },
+      { label: "Login Books", path: "/login-books" },
       { label: "Support", path: "/support" },
     ],
     CHEMISTRY: [
       { label: "Home", path: "/chemistryDashboard" },
       { label: "Results", path: "/results" },
-      { label: "Login Book", path: "/chemistryLoginBook" },
+      { label: "Login Books", path: "/login-books" },
       { label: "Support", path: "/support" },
     ],
     MC: [
       { label: "Home", path: "/mcDashboard" },
       { label: "Reports", path: "/reports-dropdown" },
       { label: "Results", path: "/results" },
-      { label: "Micro Login Book", path: "/microLoginBook" },
-      { label: "Ape Login", path: "/apeLoginBook" },
-      { label: "Chemistry Login Book", path: "/chemistryLoginBook" },
+      { label: "Login Books", path: "/login-books" },
       { label: "Support", path: "/support" },
     ],
     QA: [
       { label: "Home", path: "/qaDashboard" },
       { label: "Audit and Trail", path: "/audit" },
       { label: "Results", path: "/results" },
-      { label: "Micro Login Book", path: "/microLoginBook" },
-      { label: "Ape Login", path: "/apeLoginBook" },
-      { label: "Chemistry Login Book", path: "/chemistryLoginBook" },
+      { label: "Login Books", path: "/login-books" },
       { label: "Support", path: "/support" },
     ],
     FRONTDESK: [
@@ -97,6 +96,29 @@ export default function Header() {
   };
 
   const menu = menuByRole[role] ?? menuByRole.DEFAULT;
+
+  // Match the permissions of the existing login book routes.
+  const loginBookItems: Array<MenuItem & { roles: string[] }> = [
+    {
+      label: "Micro Login Book",
+      path: "/microLoginBook",
+      roles: ["MICRO", "MC", "SYSTEMADMIN", "ADMIN", "QA"],
+    },
+    {
+      label: "APE Login Book",
+      path: "/apeLoginBook",
+      roles: ["MICRO", "MC", "SYSTEMADMIN", "ADMIN", "QA"],
+    },
+    {
+      label: "Chemistry Login Book",
+      path: "/chemistryLoginBook",
+      roles: ["CHEMISTRY", "MC", "SYSTEMADMIN", "ADMIN", "QA"],
+    },
+  ];
+
+  const availableLoginBooks = loginBookItems.filter((item) =>
+    item.roles.includes(role),
+  );
 
   const [unreadResults, setUnreadResults] = useState(0);
   const notificationsRef = useRef<HTMLDivElement | null>(null);
@@ -181,6 +203,10 @@ export default function Header() {
     return current === target || current.startsWith(`${target}/`);
   };
 
+  const isLoginBookActive = availableLoginBooks.some((item) =>
+    isActivePath(item.path),
+  );
+
   const navBase =
     "relative inline-flex items-center px-2.5 py-1.5 text-sm font-medium transition-colors duration-150";
 
@@ -190,7 +216,9 @@ export default function Header() {
     "cursor-default text-[var(--brand)] font-semibold after:absolute after:left-2 after:right-2 after:-bottom-1 after:h-[2px] after:rounded-full after:bg-[var(--brand)] after:content-['']";
   useEffect(() => {
     setNotificationsOpen(false);
-  }, [pathname, search]);
+    setLoginBooksOpen(false);
+    setMoreOpen(false);
+  }, [pathname, search, role]);
 
   const loadNotifications = useCallback(async () => {
     if (!user) return;
@@ -245,6 +273,34 @@ export default function Header() {
       document.removeEventListener("mousedown", handleClickOutside);
     };
   }, []);
+
+  useEffect(() => {
+    if (!loginBooksOpen) return;
+
+    const handleOutside = (event: PointerEvent) => {
+      if (
+        loginBooksRef.current &&
+        !loginBooksRef.current.contains(event.target as Node)
+      ) {
+        setLoginBooksOpen(false);
+      }
+    };
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setLoginBooksOpen(false);
+        loginBooksButtonRef.current?.focus();
+      }
+    };
+
+    document.addEventListener("pointerdown", handleOutside);
+    document.addEventListener("keydown", handleEscape);
+
+    return () => {
+      document.removeEventListener("pointerdown", handleOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [loginBooksOpen]);
 
   const formatNotificationTime = (value?: string) => {
     if (!value) return "";
@@ -416,52 +472,73 @@ export default function Header() {
                 ) : item.label === "Templates" ? (
                   <TemplatesDropdown key="templates" align="right" />
                 ) : item.label === "Login Books" ? (
-                  <div key="loginbooks" className="relative">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLoginBooksOpen((v) => !v);
-                        setMoreOpen(false);
-                      }}
-                      className="hover:underline"
+                  availableLoginBooks.length > 0 ? (
+                    <div
+                      key="loginbooks"
+                      className="relative shrink-0"
+                      ref={loginBooksRef}
                     >
-                      Login Books ▾
-                    </button>
-
-                    {loginBooksOpen && (
-                      <div className="absolute right-0 mt-2 w-48 rounded-md border bg-white shadow-lg z-50">
-                        <button
-                          onClick={() => {
-                            setLoginBooksOpen(false);
-                            navigate("/microLoginBook");
-                          }}
-                          className="block w-full text-left px-4 py-2 text-sm hover:bg-gray-50"
+                      <button
+                        ref={loginBooksButtonRef}
+                        type="button"
+                        aria-expanded={loginBooksOpen}
+                        aria-controls={
+                          loginBooksOpen ? "header-login-books" : undefined
+                        }
+                        onClick={() => {
+                          setLoginBooksOpen((v) => !v);
+                          setMoreOpen(false);
+                          setNotificationsOpen(false);
+                        }}
+                        className={`${navBase} ${
+                          isLoginBookActive ? navActive : navNormal
+                        } cursor-pointer whitespace-nowrap gap-1`}
+                      >
+                        Login Books
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 20 20"
+                          fill="currentColor"
+                          className={`h-4 w-4 transition-transform ${
+                            loginBooksOpen ? "rotate-180" : ""
+                          }`}
                         >
-                          Micro Login Book
-                        </button>
+                          <path
+                            fillRule="evenodd"
+                            d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.168l3.71-3.938a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z"
+                            clipRule="evenodd"
+                          />
+                        </svg>
+                      </button>
 
-                        <button
-                          onClick={() => {
-                            setLoginBooksOpen(false);
-                            navigate("/apeLoginBook");
-                          }}
-                          className="block w-full text-left px-4 py-2 text-sm hover:bg-gray-50"
+                      {loginBooksOpen && (
+                        <div
+                          id="header-login-books"
+                          className="absolute right-0 z-50 mt-2 w-56 overflow-hidden rounded-md border border-slate-200 bg-white py-1 shadow-lg"
                         >
-                          Ape Login Book
-                        </button>
+                          {availableLoginBooks.map((book) => {
+                            const active = isActivePath(book.path);
 
-                        <button
-                          onClick={() => {
-                            setLoginBooksOpen(false);
-                            navigate("/chemistryLoginBook");
-                          }}
-                          className="block w-full text-left px-4 py-2 text-sm hover:bg-gray-50"
-                        >
-                          Chemistry Login Book
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                            return (
+                              <Link
+                                key={book.path}
+                                to={toRemembered(book.path)}
+                                aria-current={active ? "page" : undefined}
+                                onClick={() => setLoginBooksOpen(false)}
+                                className={`block whitespace-nowrap px-4 py-2.5 text-sm transition-colors ${
+                                  active
+                                    ? "bg-slate-100 font-semibold text-[var(--brand)]"
+                                    : "text-slate-700 hover:bg-slate-50 hover:text-slate-950"
+                                }`}
+                              >
+                                {book.label}
+                              </Link>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : null
                 ) : item.label === "More" ? (
                   <div key="more" className="relative">
                     <button
@@ -490,39 +567,6 @@ export default function Header() {
                             <ReportDropdown align="right" />
                           </div>
                         )}
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMoreOpen(false);
-                            navigate("/microLoginBook");
-                          }}
-                          className="block w-full text-left px-4 py-2 text-sm hover:bg-gray-50"
-                        >
-                          Micro Login Book
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMoreOpen(false);
-                            navigate("/chemistryLoginBook");
-                          }}
-                          className="block w-full text-left px-4 py-2 text-sm hover:bg-gray-50"
-                        >
-                          Chemistry Login Book
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setMoreOpen(false);
-                            navigate("/apeLoginBook");
-                          }}
-                          className="block w-full text-left px-4 py-2 text-sm hover:bg-gray-50"
-                        >
-                          Ape Login Book
-                        </button>
 
                         <button
                           type="button"
