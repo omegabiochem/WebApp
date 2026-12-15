@@ -43,6 +43,9 @@ import {
   SystemSuitabilityDashboardSheet,
   SystemSuitabilityWorkspaceReport,
 } from "../LabReports/SystemSuitability60ReportFormView";
+import { getIdentification, type IdentificationReport } from "../LabReports/IdentificationReportForm";
+import { IdentificationDashboardSheet, IdentificationWorkspaceReport } from "../LabReports/IdentificationReportFormView";
+
 
 // -----------------------------
 // Types
@@ -192,9 +195,12 @@ const ALL_STATUS_OPTIONS = [
 ];
 const isSys = (r: Pick<Report, "formType">) =>
   r.formType === "SYSTEM_SUITABILITY";
-type ReportKind = "MICRO" | "MICRO_WATER" | "STERILITY" | "APE" | "SYS";
+const isId = (r: Pick<Report, "formType">) => r.formType === "ID_REPORT";
+const isInternalReport = (r: Pick<Report, "formType">) => isSys(r) || isId(r);
+type ReportKind = "MICRO" | "MICRO_WATER" | "STERILITY" | "APE" | "SYS" | "ID";
 
 function getReportKind(r: Report): ReportKind {
+  if (isId(r)) return "ID";
   if (isSys(r)) return "SYS";
   if (r.formType === "MICRO_MIX") return "MICRO";
   if (r.formType === "MICRO_MIX_WATER") return "MICRO_WATER";
@@ -204,7 +210,7 @@ function getReportKind(r: Report): ReportKind {
 
 function getNextStatusesForReport(r: Report): string[] {
   // SYS status transitions require individual electronic signatures.
-  if (isSys(r)) return [];
+  if (isInternalReport(r)) return [];
   const s = String(r.status);
 
   if (r.formType === "STERILITY" || r.formType === "APE") {
@@ -322,6 +328,10 @@ function BulkPrintArea({
     string,
     { report: SuitabilityReport; sourceForm?: SuitabilitySourceForm }
   > | null>(null);
+  const [idPrint, setIdPrint] = useState<Record<
+    string,
+    { report: IdentificationReport; sourceForm?: SuitabilitySourceForm }
+  > | null>(null);
   const resolvePrintPane = (r: Report): "FORM" | "REPORT" =>
     printPane ??
     (["DRAFT", "UNDER_DRAFT_REVIEW", "SUBMITTED_BY_CLIENT"].includes(
@@ -338,11 +348,31 @@ function BulkPrintArea({
   React.useEffect(() => {
     let active = true;
     setSysPrint(null);
+    setIdPrint(null);
     if (!reports.length) {
       afterRef.current();
       return;
     }
     const sourceRequests = new Map<string, Promise<SuitabilitySourceForm>>();
+    Promise.all(
+      reports.filter(isId).map(async (r) => {
+        const report = await getIdentification(r.id);
+        const sourceForm =
+          resolvePrintPane(r) === "FORM"
+            ? await loadSuitabilitySourceForm(report.sourceReportId)
+            : undefined;
+        return [r.id, { report, sourceForm }] as const;
+      }),
+    )
+      .then((rows) => {
+        if (active) setIdPrint(Object.fromEntries(rows));
+      })
+      .catch((e) => {
+        if (active) {
+          toast.error(e?.message || "Unable to load ID report for printing");
+          afterRef.current();
+        }
+      });
     Promise.all(
       reports.filter(isSys).map(async (r) => {
         const report = await getSuitability(r.id);
@@ -370,7 +400,7 @@ function BulkPrintArea({
     };
   }, [jobKey]);
   React.useEffect(() => {
-    if (!sysPrint) return;
+    if (!sysPrint || !idPrint) return;
     const tid = window.setTimeout(() => window.print(), 200);
     const handleAfterPrint = () => afterRef.current();
     window.addEventListener("afterprint", handleAfterPrint);
@@ -378,8 +408,8 @@ function BulkPrintArea({
       clearTimeout(tid);
       window.removeEventListener("afterprint", handleAfterPrint);
     };
-  }, [sysPrint]);
-  if (!reports.length || !sysPrint) return null;
+  }, [sysPrint, idPrint]);
+  if (!reports.length || !sysPrint || !idPrint) return null;
 
   return (
     <div id="bulk-print-root" className="hidden print:block">
@@ -392,6 +422,21 @@ function BulkPrintArea({
             ? "FORM"
             : "REPORT");
 
+        if (isId(r)) {
+          const entry = idPrint[r.id];
+          return entry ? (
+            <div
+              key={r.id}
+              className={`report-page ${paneToPrint === "REPORT" ? "id-bulk-page" : ""}`}
+            >
+              <IdentificationDashboardSheet
+                report={entry.report}
+                sourceForm={entry.sourceForm}
+                pane={paneToPrint}
+              />
+            </div>
+          ) : null;
+        }
         if (isSys(r)) {
           const entry = sysPrint[r.id];
           return entry ? (
@@ -527,7 +572,8 @@ const DEFAULT_MICRO_FILTERS = {
     | "MICRO_WATER"
     | "STERILITY"
     | "APE"
-    | "SYS",
+    | "SYS"
+    | "ID",
   statusFilter: "ALL",
   searchClient: "",
   searchReport: "",
@@ -858,6 +904,8 @@ export default function MicroDashboard() {
         return "STERILITY";
       case "APE":
         return "APE";
+      case "ID_REPORT":
+        return "ID";
       case "SYSTEM_SUITABILITY":
         return "SYS";
       default:
@@ -914,7 +962,8 @@ export default function MicroDashboard() {
     | "MICRO_WATER"
     | "STERILITY"
     | "APE"
-    | "SYS";
+    | "SYS"
+    | "ID";
 
   const [formFilter, setFormFilter] = useState<FormFilter>(
     initialFilters.formFilter,
@@ -1112,7 +1161,8 @@ export default function MicroDashboard() {
     };
   }, [scheduleLiveDashboardRefresh]);
   useEffect(() => {
-    if (formFilter !== "SYS" && formFilter !== "ALL") return;
+    if (formFilter !== "SYS" && formFilter !== "ID" && formFilter !== "ALL")
+      return;
     const refresh = () => {
       if (document.visibilityState === "visible")
         scheduleLiveDashboardRefresh();
@@ -1460,6 +1510,7 @@ export default function MicroDashboard() {
   const correctionCloseTimerRef = React.useRef<number | null>(null);
 
   const statusOptions = useMemo(() => {
+    if (formFilter === "ID") return ["ALL", "UNDER_TESTING_REVIEW"] as const;
     if (formFilter === "SYS") return SYS_ONLY_STATUSES;
     if (formFilter === "ALL") return ALL_STATUS_OPTIONS;
     if (formFilter === "STERILITY" || formFilter === "APE") {
@@ -1659,6 +1710,11 @@ export default function MicroDashboard() {
     if (isTerminalStatus(r.status)) return false;
 
     const role = user?.role as Role | undefined;
+    if (isId(r))
+      return (
+        r.status === "UNDER_TESTING_REVIEW" &&
+        ["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(role || "")
+      );
     if (isSys(r)) {
       if (["DRAFT", "UNDER_TESTING_REVIEW"].includes(r.status)) {
         return ["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(role || "");
@@ -1944,7 +2000,7 @@ export default function MicroDashboard() {
   const selected = selectedReportObjects;
 
   const selectedSameKindAndStatus = useMemo(() => {
-    if (!selected.length || selected.some(isSys)) return false;
+    if (!selected.length || selected.some(isInternalReport)) return false;
 
     const kind0 = getReportKind(selected[0]);
     const status0 = String(selected[0].status);
@@ -1968,7 +2024,7 @@ export default function MicroDashboard() {
   }, []);
 
   async function autoAdvanceAndOpen(r: Report, actor: string): Promise<Report> {
-    if (isSys(r)) return r;
+    if (isInternalReport(r)) return r;
     let updatedReport: Report | null = null;
 
     const move = async (nextStatus: string, reason: string) => {
@@ -2188,6 +2244,8 @@ export default function MicroDashboard() {
         return "Sterility";
       case "APE":
         return "APE";
+      case "ID":
+        return "ID";
       case "SYS":
         return "SYS";
       default:
@@ -2368,8 +2426,8 @@ export default function MicroDashboard() {
   };
 
   async function applyBulkStatusChange(toStatus: string) {
-    if (selected.some(isSys)) {
-      toast.error("SYS reports require individual signatures");
+    if (selected.some(isInternalReport)) {
+      toast.error("SYS and ID reports use dedicated workflows");
       return;
     }
     setBulkUpdating(true);
@@ -2527,7 +2585,7 @@ export default function MicroDashboard() {
     if (targets.length > 1) {
       setSelectedReport(null);
       setSelectedModalMode("VIEW");
-      setWorkspaceSysSnapshots(targets.filter(isSys));
+      setWorkspaceSysSnapshots(targets.filter(isInternalReport));
       setWorkspaceIds(targets.map((r) => r.id));
       setWorkspaceMode("VIEW");
       setWorkspaceLayout("VERTICAL");
@@ -2576,7 +2634,7 @@ export default function MicroDashboard() {
     setSelectedReport(null);
     setSelectedModalMode("UPDATE");
 
-    setWorkspaceSysSnapshots(targets.filter(isSys));
+    setWorkspaceSysSnapshots(targets.filter(isInternalReport));
     setWorkspaceIds(targets.map((r) => r.id));
     setWorkspaceMode("UPDATE");
     setWorkspaceLayout("VERTICAL");
@@ -2586,7 +2644,7 @@ export default function MicroDashboard() {
 
   function handleWorkspaceReportChanged(updated: any) {
     if (!updated?.id) return;
-    if (isSys(updated)) {
+    if (isInternalReport(updated)) {
       setWorkspaceSysSnapshots((prev) =>
         prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)),
       );
@@ -2698,10 +2756,8 @@ export default function MicroDashboard() {
     const selected = selectedReportObjects;
 
     if (!selected.length) return;
-    if (selected.some(isSys)) {
-      toast.error(
-        "SYS uses its dedicated signature workflow. Corrections are not enabled for SYS.",
-      );
+    if (selected.some(isInternalReport)) {
+      toast.error("Corrections are not enabled for SYS or ID.");
       return;
     }
 
@@ -2795,7 +2851,7 @@ export default function MicroDashboard() {
     );
   }
   const selectedHasCorrectionLockedStatus = selectedReportObjects.some(
-    (r) => isSys(r) || isCorrectionFlowStatus(String(r.status)),
+    (r) => isInternalReport(r) || isCorrectionFlowStatus(String(r.status)),
   );
 
   function getApeReportTab(parentId: string): ApeReportTab {
@@ -3495,6 +3551,7 @@ export default function MicroDashboard() {
   page-break-inside: auto !important;
 }
 
+      #bulk-print-root .id-bulk-page { min-height:0 !important; height:auto !important; }
       #bulk-print-root .sys-bulk-page { min-height: 0 !important; height: auto !important; }
       #bulk-print-root .sys-sheet { position: static !important; width: 100% !important; min-height: 0 !important; margin: 0 !important; padding: 0 4mm !important; box-shadow: none !important; border: none !important; }
       #bulk-print-root .sys-sheet, #bulk-print-root .sys-sheet * { visibility: visible !important; }
@@ -3544,9 +3601,9 @@ export default function MicroDashboard() {
         <div className="min-w-0 flex-[1_0_400px] max-w-full">
           <h1 className="text-2xl font-bold tracking-tight">Micro Dashboard</h1>
           <p className="text-sm text-slate-500">
-            Queue of Micro Mix, Micro Water, Sterility, APE and
+            Queue of Micro Mix, Micro Water, Sterility, APE,
             <br />
-            System Suitability reports for micro team.
+            System Suitability and ID reports for micro team.
           </p>
         </div>
 
@@ -3636,7 +3693,7 @@ export default function MicroDashboard() {
               }}
               disabled={
                 !selectedIds.length ||
-                selectedReportObjects.some(isSys) ||
+                selectedReportObjects.some(isInternalReport) ||
                 printingBulk
               }
               className={classNames(
@@ -3667,13 +3724,15 @@ export default function MicroDashboard() {
               : `Print selected (${selectedIds.length})`}
           </button>
 
-          {formFilter === "SYS" && (
+          {(formFilter === "SYS" || formFilter === "ID") && (
             <button
               type="button"
               className="inline-flex shrink-0 items-center whitespace-nowrap rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white shadow-sm hover:bg-blue-700"
               onClick={() =>
                 navigate(
-                  `/reports/system-suitability/new?returnTo=${encodeURIComponent("/microDashboard?form=SYS")}`,
+                  formFilter === "ID"
+                    ? "/reports/id-report/new"
+                    : `/reports/system-suitability/new?returnTo=${encodeURIComponent("/microDashboard?form=SYS")}`,
                 )
               }
             >
@@ -3700,7 +3759,15 @@ export default function MicroDashboard() {
       <div className="mb-3 border-b border-slate-200">
         <nav className="-mb-px flex gap-6 text-sm">
           {(
-            ["ALL", "MICRO", "MICRO_WATER", "STERILITY", "APE", "SYS"] as const
+            [
+              "ALL",
+              "MICRO",
+              "MICRO_WATER",
+              "STERILITY",
+              "APE",
+              "SYS",
+              "ID",
+            ] as const
           ).map((ft) => {
             const isActive = formFilter === ft;
             return (
@@ -3723,8 +3790,8 @@ export default function MicroDashboard() {
                       ? "Sterility"
                       : ft === "APE"
                         ? "APE"
-                        : ft === "SYS"
-                          ? "SYS"
+                        : ft === "SYS" || ft === "ID"
+                          ? ft
                           : "Micro Water"}
               </button>
             );
@@ -4185,7 +4252,7 @@ export default function MicroDashboard() {
                     const badgeClass =
                       r.formType === "STERILITY" ||
                       r.formType === "APE" ||
-                      isSys(r)
+                      isInternalReport(r)
                         ? (STERILITY_STATUS_COLORS[
                             r.status as SterilityReportStatus
                           ] ??
@@ -4522,7 +4589,7 @@ export default function MicroDashboard() {
                 <button
                   disabled={
                     printingSingle ||
-                    (isSys(selectedReport) &&
+                    (isInternalReport(selectedReport) &&
                       selectedViewPane === "ATTACHMENTS")
                   }
                   className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
@@ -4668,7 +4735,16 @@ export default function MicroDashboard() {
             </div>
 
             <div className="flex-1 overflow-y-auto px-6 py-4 min-h-0">
-              {isSys(selectedReport) ? (
+              {isId(selectedReport) ? (
+                <IdentificationWorkspaceReport
+                  key={selectedReport.id}
+                  id={selectedReport.id}
+                  version={selectedReport.version}
+                  pane={selectedViewPane}
+                  mode="VIEW"
+                  onChanged={handleWorkspaceReportChanged}
+                />
+              ) : isSys(selectedReport) ? (
                 <SystemSuitabilityWorkspaceReport
                   key={selectedReport.id}
                   id={selectedReport.id}

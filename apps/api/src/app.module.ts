@@ -38,6 +38,7 @@ import { ChemistryDashboardModule } from './dashboards/chemistry-dashboard/chemi
 import { ClientDetailsModule } from './client-details/client-details/client-details.module';
 import { BillingModule } from './billing/billing.module';
 import { TestingInquiriesModule } from './testinginquiries/testing-inquiries.module';
+import { IdentificationReportModule } from './identification-reports/identification-report.module';
 
 @Module({
   imports: [
@@ -68,6 +69,7 @@ import { TestingInquiriesModule } from './testinginquiries/testing-inquiries.mod
     ClientDetailsModule,
     BillingModule,
     TestingInquiriesModule,
+    IdentificationReportModule,
   ],
   controllers: [HealthController, FaviconController],
   providers: [

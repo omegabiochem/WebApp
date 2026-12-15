@@ -18,6 +18,8 @@ import ApeReport from "../pages/LabReports/ApeReport";
 import { api } from "../lib/api";
 import { SystemSuitabilityWorkspaceReport } from "../pages/LabReports/SystemSuitability60ReportFormView";
 
+import { IdentificationWorkspaceReport } from "../pages/LabReports/IdentificationReportFormView";
+
 type WorkspaceMode = "VIEW" | "UPDATE";
 type WorkspaceLayout = "VERTICAL" | "HORIZONTAL";
 
@@ -320,7 +322,7 @@ export default function ReportWorkspaceModal({
       setPaneByReportId((prev) => {
         const next = { ...prev };
         for (const report of reports)
-          if (report.formType === "SYSTEM_SUITABILITY")
+          if (["SYSTEM_SUITABILITY", "ID_REPORT"].includes(report.formType))
             next[report.id] = "REPORT";
         return next;
       });
@@ -621,12 +623,16 @@ export default function ReportWorkspaceModal({
       return "REPORT";
     }
 
-    if (r.formType === "SYSTEM_SUITABILITY") return "REPORT";
+    if (["SYSTEM_SUITABILITY", "ID_REPORT"].includes(r.formType))
+      return "REPORT";
     return paneFor(String(r.status));
   }
 
   function setPane(r: ReportItem, pane: ViewPane) {
-    if (r.formType === "SYSTEM_SUITABILITY" && pane !== getPane(r)) {
+    if (
+      ["SYSTEM_SUITABILITY", "ID_REPORT"].includes(r.formType) &&
+      pane !== getPane(r)
+    ) {
       if (sysBusy.current.has(r.id)) return;
       if (
         sysDirty.current.has(r.id) &&
@@ -878,10 +884,26 @@ export default function ReportWorkspaceModal({
 
                 {/* Shared Form / Report / Attachments switcher */}
                 {(r.formType === "APE" ||
-                  r.formType === "SYSTEM_SUITABILITY") &&
+                  r.formType === "SYSTEM_SUITABILITY" ||
+                  r.formType === "ID_REPORT") &&
                   renderMainTabs(r)}
 
-                {r.formType === "SYSTEM_SUITABILITY" ? (
+                {r.formType === "ID_REPORT" ? (
+                  <IdentificationWorkspaceReport
+                    key={r.id}
+                    id={r.id}
+                    version={r.version}
+                    pane={getPane(r)}
+                    mode={mode}
+                    onChanged={(updated) => handleReportChanged(r, updated)}
+                    onDirtyChange={(dirty) =>
+                      changeSysFlag(sysDirty.current, r.id, dirty)
+                    }
+                    onBusyChange={(busy) =>
+                      changeSysFlag(sysBusy.current, r.id, busy)
+                    }
+                  />
+                ) : r.formType === "SYSTEM_SUITABILITY" ? (
                   <SystemSuitabilityWorkspaceReport
                     key={r.id}
                     id={r.id}

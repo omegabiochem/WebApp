@@ -60,6 +60,12 @@ import {
   SystemSuitabilityListPage,
 } from "./pages/LabReports/SystemSuitability60ReportFormView";
 
+import {
+  IdentificationReportSourcePicker,
+  IdentificationReportDetailsPage,
+  IdentificationReportListPage,
+} from "./pages/LabReports/IdentificationReportFormView";
+
 export const router = createBrowserRouter([
   {
     path: "/",
@@ -278,6 +284,47 @@ export const router = createBrowserRouter([
           <RequireAuth>
             <RequireRole roles={["CLIENT", "ADMIN", "SYSTEMADMIN"]}>
               <ApeReportForm />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+
+      {
+        path: "reports/id-report/new",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN"]}>
+              <IdentificationReportSourcePicker />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/id-report/:id/edit",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN"]}>
+              <IdentificationReportDetailsPage edit />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/id-report/:id",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA"]}>
+              <IdentificationReportDetailsPage />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/id-report",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA"]}>
+              <IdentificationReportListPage />
             </RequireRole>
           </RequireAuth>
         ),

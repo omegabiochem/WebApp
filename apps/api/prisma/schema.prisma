@@ -35,17 +35,18 @@ model Report {
   reportType     ReportType?
   parentReportId String?
 
-  attachments         Attachment[]
-  microMix            MicroMixDetails?
-  microMixWater       MicroMixWaterDetails?
-  sterility           sterilityDetails?
-  ape                 ApeDetails?
-  apeValidationReport ApeValidationReportDetails?
-  apeReport           ApeReportDetails?
-  statusHistory       StatusHistory[]
-  systemSuitability   SystemSuitabilityReportDetails?  @relation("SystemSuitabilityOwnReport")
-  suitabilityChildren SystemSuitabilityReportDetails[] @relation("SystemSuitabilitySourceReport")
-  suitabilityLogin    SystemSuitabilityLogin?          @relation("SystemSuitabilityLoginSource")
+  identificationReports IdentificationReport[]           @relation("IdentificationSource")
+  attachments           Attachment[]
+  microMix              MicroMixDetails?
+  microMixWater         MicroMixWaterDetails?
+  sterility             sterilityDetails?
+  ape                   ApeDetails?
+  apeValidationReport   ApeValidationReportDetails?
+  apeReport             ApeReportDetails?
+  statusHistory         StatusHistory[]
+  systemSuitability     SystemSuitabilityReportDetails?  @relation("SystemSuitabilityOwnReport")
+  suitabilityChildren   SystemSuitabilityReportDetails[] @relation("SystemSuitabilitySourceReport")
+  suitabilityLogin      SystemSuitabilityLogin?          @relation("SystemSuitabilityLoginSource")
 
   // -------------------------
   // BILLING
@@ -2102,4 +2103,63 @@ model SystemSuitabilityLogin {
 
   sourceReport Report                           @relation("SystemSuitabilityLoginSource", fields: [sourceReportId], references: [id], onDelete: Restrict)
   reports      SystemSuitabilityReportDetails[]
+}
+
+model IdentificationReport {
+  id                 String                     @id @default(cuid())
+  reportNumber       String                     @unique
+  requestId          String                     @unique
+  sourceReportId     String
+  sourceFormNumber   String
+  sourceReportNumber String?
+  clientCode         String?
+  client             String?
+  description        String?
+  lotNo              String?
+  formulaNo          String?
+  dateSent           DateTime?
+  dateTested         DateTime?                  @db.Date
+  dateCompleted      DateTime?                  @db.Date
+  testReference      String                     @default("")
+  idKitLotNo         String                     @default("")
+  idKitExpiryDate    DateTime?                  @db.Date
+  orderNo            String                     @default("")
+  idKit              String                     @default("")
+  gramStain          String                     @default("")
+  result             String                     @default("")
+  confidenceLevel    String                     @default("")
+  comments           String                     @default("")
+  status             ReportStatus               @default(UNDER_TESTING_REVIEW)
+  version            Int                        @default(1)
+  lockedAt           DateTime?
+  createdBy          String
+  updatedBy          String
+  createdAt          DateTime                   @default(now())
+  updatedAt          DateTime                   @updatedAt
+  attachments        IdentificationAttachment[]
+  sourceReport       Report                     @relation("IdentificationSource", fields: [sourceReportId], references: [id], onDelete: Restrict)
+
+  @@index([sourceReportId])
+  @@index([status, updatedAt])
+  @@index([clientCode])
+}
+
+model IdentificationReportSequence {
+  year       Int @id
+  lastNumber Int @default(0)
+}
+
+model IdentificationAttachment {
+  id            String               @id @default(cuid())
+  reportId      String
+  reportVersion Int
+  filename      String
+  storageKey    String
+  checksum      String
+  createdBy     String
+  createdAt     DateTime             @default(now())
+  report        IdentificationReport @relation(fields: [reportId], references: [id], onDelete: Restrict)
+
+  @@unique([reportId, reportVersion, checksum])
+  @@index([reportId, createdAt])
 }

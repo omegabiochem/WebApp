@@ -1,6 +1,12 @@
 // USP 60: read-only and printable report. Shares the layout in its corresponding form file.
 import { useEffect, useRef, useState } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import {
+  Link,
+  useBlocker,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
 import Form60, {
   SystemSuitabilityViewer,
@@ -9,6 +15,7 @@ import Form60, {
   type SuitabilityViewProps,
   SystemSuitabilitySigning,
   SystemSuitabilityEditor,
+  SystemSuitabilityPaneSwitcher,
   USP60,
   getSource,
   getSuitability,
@@ -123,12 +130,12 @@ export function SystemSuitabilityDetailsPage({
   const Form = FORMS[report.chapter];
   const View = VIEWS[report.chapter];
   if (!Form || !View) return <Message error="Unknown chapter." />;
-  return edit &&
-    ["DRAFT", "UNDER_TESTING_REVIEW"].includes(report.status) &&
-    !report.lockedAt &&
-    !report.testedBy &&
-    !report.reviewedBy ? (
-    <Form key={`${id}:${report.version}`} report={report} />
+  return edit ? (
+    <SystemSuitabilityStandaloneEditor
+      key={id}
+      report={report}
+      onSaved={(updated) => setState({ id, report: updated })}
+    />
   ) : (
     <View key={`${id}:${report.version}`} report={report} />
   );
@@ -429,6 +436,79 @@ export function SystemSuitabilityWorkspaceReport({
           onBusyChange={changeSigningBusy}
         />
       )}
+    </div>
+  );
+}
+
+// Standalone Update uses the same Form / Report / Attachment panes as ID.
+// Reuse the existing workspace to keep version checks, editing and signing rules.
+function SystemSuitabilityStandaloneEditor({
+  report,
+  onSaved,
+}: {
+  report: SuitabilityReport;
+  onSaved: (report: SuitabilityReport) => void;
+}) {
+  const [pane, setPane] = useState<SuitabilityPane>("REPORT");
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const navigate = useNavigate();
+  const [params] = useSearchParams();
+  const requestedReturn = params.get("returnTo");
+  const returnTo =
+    requestedReturn && /^\/microDashboard(?:\?|$)/.test(requestedReturn)
+      ? requestedReturn
+      : null;
+  const blocker = useBlocker(dirty || busy);
+  useEffect(() => {
+    if (blocker.state !== "blocked") return;
+    if (!busy && window.confirm("You have unsaved changes. Leave anyway?"))
+      blocker.proceed();
+    else blocker.reset();
+  }, [blocker, busy]);
+  function changePane(next: SuitabilityPane) {
+    if (next === pane || busy) return;
+    if (
+      dirty &&
+      !window.confirm("You have unsaved changes. Discard and switch tabs?")
+    )
+      return;
+    setDirty(false);
+    setPane(next);
+  }
+  return (
+    <div className="min-w-0 p-4">
+      <SystemSuitabilityPaneSwitcher
+        pane={pane}
+        onChange={changePane}
+        disabled={busy}
+        actions={
+          <button
+            type="button"
+            disabled={busy}
+            className="rounded-md border px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-60"
+            onClick={() =>
+              navigate(
+                returnTo ||
+                  `/reports/system-suitability/${encodeURIComponent(report.id)}`,
+              )
+            }
+          >
+            Close
+          </button>
+        }
+      />
+      <SystemSuitabilityWorkspaceReport
+        id={report.id}
+        version={report.version}
+        pane={pane}
+        mode="UPDATE"
+        onChanged={(updated: SuitabilityReport) =>
+          onSaved({ ...updated, formNumber: report.formNumber })
+        }
+        onDirtyChange={setDirty}
+        onBusyChange={setBusy}
+      />
     </div>
   );
 }

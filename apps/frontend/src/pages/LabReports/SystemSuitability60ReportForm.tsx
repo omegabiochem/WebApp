@@ -155,10 +155,77 @@ export const updateSuitability = (
     body: JSON.stringify({ expectedVersion, ...fields }),
   });
 
+// Match the ID / Micro Mix report presentation. All rules are scoped to SYS.
 const PRINT_AND_REPORT_STYLES = `
-.sys-page{padding:20px 12px;background:#f1f5f9;min-height:100%;color:#0f172a}.sys-sheet-wrap{overflow-x:auto;padding:4px 0 20px}.sys-sheet{box-sizing:border-box;width:794px;max-width:none;min-height:1123px;margin:0 auto;padding:24px 64px 24px;display:flex;flex-direction:column;background:white;color:#000;font-family:inherit;font-size:12px;line-height:1.375;box-shadow:0 3px 20px #0002;border:1px solid #ddd}.sys-sheet > :not(style){flex-shrink:0}.sys-letterhead{text-align:center;color:#000;font-family:inherit;font-size:12px;line-height:1.375}.sys-letterhead h1{font-family:inherit;font-size:22px;font-weight:700;letter-spacing:.025em;color:blue;margin:0 0 3px}.sys-title{font-family:inherit;font-size:18px;font-weight:700;text-align:center;text-decoration:underline;margin:24px 0 18px}.sys-document-status{font-family:inherit;font-size:10px;font-weight:600;color:#475569;margin-top:6px}.sys-document-status-void{color:#991b1b;font-weight:700}.sys-info,.sys-organisms{border-collapse:collapse;width:100%;table-layout:fixed}.sys-info td,.sys-organisms td,.sys-organisms th{border:1px solid #000;overflow-wrap:anywhere}.sys-info td{padding:3px 7px;vertical-align:top;font-size:12px;font-weight:400}.sys-field-label{font-weight:600}.sys-fda{color:blue;font-size:16px;margin-bottom:3px}.sys-email{color:blue}.sys-description{min-height:42px;line-height:1.25;white-space:pre-wrap}.sys-organisms{margin-top:16px}.sys-overall{font-weight:400;margin:10px 0 3px 0}.sys-organisms th{font-size:12px;font-weight:600;padding:9px 3px}.sys-organisms td,.sys-organisms tbody th{height:50px;padding:6px 4px;text-align:center;vertical-align:middle;font-size:12px}.sys-organism{font-weight:600;font-style:italic}.sys-value{white-space:pre-wrap;overflow-wrap:anywhere}.sys-editing input,.sys-editing select,.sys-editing textarea{font:inherit;box-sizing:border-box;width:100%;max-width:100%;min-width:0;padding:4px 3px;border:1px solid #cbd5e1;border-radius:3px;background:#f8fafc;color:black}.sys-editing input:focus,.sys-editing select:focus,.sys-editing textarea:focus{outline:2px solid #60a5fa}.sys-info input{width:100%;margin-top:2px}.sys-overall select{width:auto;min-width:100px}.sys-comments{margin-top:16px;white-space:pre-wrap;overflow-wrap:anywhere}.sys-comments textarea{min-height:62px;display:block}.sys-footer{margin-top:24px;break-inside:avoid}.sys-report-footer{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-top:auto;padding-top:18px;font-family:inherit;font-size:10px;line-height:1.4;color:#475569;break-inside:avoid}.sys-accreditation{min-width:0;flex:1}.sys-revision{margin-top:8px;font-size:10px;color:#475569}.sys-logos{display:flex;gap:8px;align-items:center}.sys-logos img{width:64px;height:64px;object-fit:contain;border:1px solid #ddd;border-radius:3px;background:#fff}.sys-accreditation-no{width:136px;font-size:8px;text-align:center;font-weight:600;margin:4px 0 6px}.sys-qr-block{display:flex;align-items:flex-end;gap:8px;min-width:0}.sys-qr-meta{text-align:right;font-size:11px;max-width:175px;overflow-wrap:anywhere}.sys-qr-meta strong{color:#111;font-weight:600}.sys-qr-code{width:116px;height:116px;flex:0 0 116px;display:block;background:white}.sys-qr-code svg{display:block;width:100%;height:100%}.sys-signatures{display:grid;grid-template-columns:1fr 1fr;gap:20px;font-size:12px;font-weight:400}.sys-sign-block{display:flex;flex-direction:column;gap:10px}.sys-sign-row{display:flex;align-items:baseline;gap:6px}.sys-sign-row>span:first-child{min-width:112px}.sys-sign-line{flex:1;min-height:18px;border-bottom:1px solid black;overflow-wrap:anywhere}.sys-denotes{font-size:11px;margin:0 0 12px;line-height:1.375}.sys-toolbar{max-width:900px;margin:0 auto 16px;display:flex;flex-wrap:wrap;align-items:center;gap:10px}.sys-toolbar button,.sys-toolbar a{font:600 14px Arial,sans-serif;padding:8px 14px;border:1px solid #cbd5e1;background:white;border-radius:8px;cursor:pointer}.sys-toolbar .sys-primary{background:#1d4ed8;color:white;border-color:#1d4ed8}.sys-toolbar button:disabled{opacity:.5;cursor:not-allowed}.sys-alert{max-width:900px;margin:0 auto 12px;padding:10px;border:1px solid #fca5a5;border-radius:8px;background:#fef2f2;color:#991b1b}.sys-toolbar .sys-status{margin-left:auto;font-size:13px;font-weight:600}
-.sys-update-sheet{width:100%;max-width:800px;border:1px solid black;padding:16px;box-shadow:0 1px 3px #0002}.sys-update-sheet .sys-info td:has(input){vertical-align:middle}.sys-update-sheet .sys-info td:has(input) input{display:inline-block;width:auto;max-width:100%;margin:0 0 0 4px;vertical-align:middle;padding:2px 4px}.sys-update-sheet input,.sys-update-sheet select,.sys-update-sheet textarea{border:1px solid #000b;border-radius:0;background:white;padding:2px 4px}.sys-update-sheet .sys-overall select{width:auto}.sys-update-sheet .sys-comments textarea{min-height:62px}.sys-update-sheet .sys-info input[type=date]{max-width:145px}.sys-update-sheet .sys-info input:not([type=date]){max-width:65%}
-@media print{@page{size:A4 portrait;margin:12mm}html,body{margin:0!important;padding:0!important;background:white!important}body:not(:has(#bulk-print-root)):has(.sys-sheet) *{visibility:hidden!important}body:not(:has(#bulk-print-root)):has(.sys-sheet) .sys-sheet,body:not(:has(#bulk-print-root)):has(.sys-sheet) .sys-sheet *{visibility:visible!important}body:not(:has(#bulk-print-root)):has(.sys-sheet) .sys-sheet{position:absolute;left:0;top:0;width:100%!important;min-height:272mm!important;margin:0!important;padding:0 4mm!important;border:0!important;box-shadow:none!important}.sys-no-print{display:none!important}.sys-sheet-wrap{overflow:visible!important;padding:0!important}.sys-page{background:white!important;padding:0!important}.sys-organisms tr,.sys-info tr,.sys-footer{break-inside:avoid;page-break-inside:avoid}.sys-title{margin-top:20px}.sys-organisms td,.sys-organisms tbody th{height:48px}.sys-footer{margin-top:20px}.sys-report-footer{margin-top:auto;padding-top:12px}#bulk-print-root .sys-bulk-page > .sys-sheet{min-height:278mm!important}.sys-letterhead h1,.sys-fda,.sys-email{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+.sys-sheet-wrap { overflow-x:auto; padding:0 0 16px; }
+.sys-sheet { box-sizing:border-box; width:100%; max-width:800px; min-height:1122px; margin:0 auto; padding:16px; border:1px solid #000; background:#fff; color:#000; display:flex; flex-direction:column; font-family:inherit; font-size:12px; line-height:1.375; box-shadow:0 1px 3px #0002; }
+.sys-sheet > :not(style) { flex-shrink:0; }
+.sys-sheet .sys-letterhead { text-align:center; margin-bottom:8px; font-size:12px; line-height:1.375; }
+.sys-sheet .sys-letterhead h1 { font:inherit; font-size:22px; font-weight:700; letter-spacing:.025em; color:blue; margin:0; }
+.sys-sheet .sys-fda { color:blue; font-size:16px; }
+.sys-sheet .sys-email { color:blue; }
+.sys-sheet .sys-title-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,3fr) minmax(0,1fr); align-items:center; gap:8px; margin-top:4px; }
+.sys-sheet .sys-number { font-size:12px; font-weight:700; overflow-wrap:anywhere; }
+.sys-sheet .sys-title { font-size:18px; font-weight:700; text-align:center; text-decoration:underline; margin:0; overflow-wrap:anywhere; }
+.sys-sheet .sys-info,.sys-sheet .sys-organisms { border-collapse:collapse; width:100%; table-layout:fixed; }
+.sys-sheet .sys-info td,.sys-sheet .sys-organisms td,.sys-sheet .sys-organisms th { border:1px solid #000; padding:3px 8px; overflow-wrap:anywhere; }
+.sys-sheet .sys-info td { vertical-align:middle; font-size:12px; font-weight:400; }
+.sys-sheet .sys-field-label,.sys-sheet .sys-organisms th { font-weight:600; }
+.sys-sheet .sys-field { display:flex; align-items:center; gap:4px; min-width:0; min-height:20px; }
+.sys-sheet .sys-field > .sys-field-label { flex-shrink:0; }
+.sys-sheet .sys-field > .sys-value { flex:1; min-width:0; }
+.sys-sheet .sys-value { font-weight:400; white-space:pre-wrap; overflow-wrap:anywhere; }
+.sys-sheet .sys-description { min-height:40px; white-space:pre-wrap; }
+.sys-sheet .sys-result-heading { margin:16px 0 8px; font-weight:600; font-size:12px; }
+.sys-sheet .sys-organisms th { font-size:12px; padding:6px 4px; vertical-align:middle; text-align:center; }
+.sys-sheet .sys-organisms td,.sys-sheet .sys-organisms tbody th { height:52px; padding:5px 4px; text-align:center; vertical-align:middle; font-size:12px; }
+.sys-sheet .sys-organism { font-weight:600; font-style:italic; }
+.sys-sheet .sys-control { flex:1; min-width:0; max-width:100%; width:100%; box-sizing:border-box; border:1px solid rgba(0,0,0,.7); border-radius:0; padding:2px 4px; font:inherit; color:#000; background:white; }
+.sys-sheet .sys-control:focus { outline:1px solid #2563eb; border-color:#2563eb; }
+.sys-sheet .sys-organisms .sys-control { text-align:center; }
+.sys-sheet .sys-overall { margin:10px 0 0; font-weight:400; }
+.sys-sheet .sys-overall select { width:auto; min-width:100px; }
+.sys-sheet .sys-comments { margin-top:16px; border:1px solid #000; padding:8px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.sys-sheet .sys-comments textarea { min-height:48px; resize:vertical; display:block; line-height:1.5; }
+.sys-sheet .sys-comments .sys-value { display:block; min-height:48px; }
+.sys-sheet .sys-footer { margin-top:16px; break-inside:avoid; }
+.sys-sheet .sys-denotes { font-size:11px; margin:0 0 12px; line-height:1.375; font-style:italic; }
+.sys-sheet .sys-signatures { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:24px; font-size:12px; font-weight:400; }
+.sys-sheet .sys-sign-block { padding:8px; }
+.sys-sheet .sys-sign-row { display:flex; align-items:baseline; gap:8px; margin-bottom:8px; }
+.sys-sheet .sys-sign-row > .sys-field-label { white-space:nowrap; }
+.sys-sheet .sys-sign-line { flex:1; min-width:0; min-height:20px; border-bottom:1px solid #000; overflow-wrap:anywhere; }
+.sys-sheet .sys-report-footer { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; margin-top:auto; padding-top:16px; font-size:10px; line-height:1.4; color:#475569; break-inside:avoid; }
+.sys-sheet .sys-accreditation { min-width:0; flex:1; }
+.sys-sheet .sys-logos { display:flex; gap:8px; align-items:center; }
+.sys-sheet .sys-logos img { width:64px; height:64px; object-fit:contain; background:#fff; }
+.sys-sheet .sys-accreditation-no { width:136px; font-size:8px; text-align:center; font-weight:600; margin:4px 0 6px; }
+.sys-sheet .sys-revision { margin-top:8px; font-size:10px; }
+.sys-sheet .sys-document-status { font-size:10px; font-weight:600; margin-top:6px; }
+.sys-sheet .sys-document-status-void { color:#991b1b; font-weight:700; }
+.sys-sheet .sys-qr-block { display:flex; align-items:flex-end; gap:8px; min-width:0; }
+.sys-sheet .sys-qr-meta { text-align:right; font-size:11px; max-width:175px; overflow-wrap:anywhere; }
+.sys-sheet .sys-qr-meta strong { color:#111; font-weight:600; }
+.sys-sheet .sys-qr-code { width:36mm; height:36mm; flex:0 0 36mm; display:block; background:white; }
+.sys-sheet .sys-qr-code svg { display:block; width:100%; height:100%; }
+.sys-sheet .sys-print-value,.sys-sheet .sys-comments .sys-print-value { display:none; }
+.sys-alert { max-width:800px; margin:0 auto 12px; padding:10px; border:1px solid #fca5a5; border-radius:8px; background:#fef2f2; color:#991b1b; }
+@media screen and (max-width:640px) {
+ .sys-sheet { min-width:620px; }
+}
+@media print {
+ @page { size:A4 portrait; margin:6mm 10mm 12mm 10mm; }
+ body:not(:has(#bulk-print-root)):has(.sys-sheet) * { visibility:hidden!important; }
+ body:not(:has(#bulk-print-root)):has(.sys-sheet) .sys-sheet,body:not(:has(#bulk-print-root)):has(.sys-sheet) .sys-sheet * { visibility:visible!important; }
+ body:not(:has(#bulk-print-root)):has(.sys-sheet) .sys-sheet { position:absolute; left:0; top:0; width:100%!important; max-width:none!important; min-height:276mm!important; margin:0!important; padding:0!important; border:0!important; box-shadow:none!important; }
+ #bulk-print-root .sys-bulk-page .sys-sheet { position:static!important; width:100%!important; max-width:none!important; min-height:278mm!important; margin:0!important; padding:0!important; border:0!important; box-shadow:none!important; }
+ .sys-no-print,.sys-sheet .sys-control { display:none!important; }
+ .sys-sheet .sys-print-value { display:block!important; }
+ .sys-sheet .sys-overall .sys-print-value { display:inline!important; }
+ .sys-sheet-wrap { overflow:visible!important; padding:0!important; }
+ .sys-sheet tr,.sys-sheet .sys-footer,.sys-sheet .sys-report-footer { break-inside:avoid; page-break-inside:avoid; }
+ .sys-sheet { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+}
 `;
 
 export type SheetHeader = {
@@ -166,6 +233,7 @@ export type SheetHeader = {
   description?: string | null;
   lotNo?: string | null;
   loginNumber?: string | null;
+  sourceFormNumber?: string | null;
   reportId?: string | null;
   status?: string;
   testedBy?: string | null;
@@ -197,17 +265,29 @@ function SelectCell({
 }) {
   const all = value && !options.includes(value) ? [...options, value] : options;
   return (
-    <select
-      aria-label={label}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-    >
-      {all.map((o) => (
-        <option key={o} value={o}>
-          {o || "Select"}
-        </option>
-      ))}
-    </select>
+    <>
+      <select
+        className="input-editable sys-control"
+        aria-label={label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        {all.map((o) => (
+          <option key={o} value={o}>
+            {o || "Select"}
+          </option>
+        ))}
+      </select>
+      <span className="sys-value sys-print-value">
+        {label === "Overall result"
+          ? value === "PASS"
+            ? "Pass"
+            : value === "FAIL"
+              ? "Fail"
+              : "Pending"
+          : value}
+      </span>
+    </>
   );
 }
 function SystemSuitabilityReportFooter({
@@ -344,27 +424,46 @@ export function SystemSuitabilitySheet({
     placeholder = "",
   ) =>
     editing ? (
-      <input
-        aria-label={label}
-        value={value}
-        maxLength={120}
-        placeholder={placeholder}
-        onChange={(e) => cb(e.target.value)}
-      />
+      <>
+        <input
+          className="input-editable sys-control"
+          aria-label={label}
+          value={value}
+          maxLength={120}
+          placeholder={placeholder}
+          onChange={(e) => cb(e.target.value)}
+        />
+        <span className="sys-value sys-print-value">{value}</span>
+      </>
     ) : (
       <span className="sys-value">{value}</span>
     );
   const date = (key: "dateTested" | "dateCompleted", label: string) =>
     editing ? (
-      <input
-        type="date"
-        aria-label={label}
-        value={fields[key]?.slice(0, 10) ?? ""}
-        onChange={(e) => set(key, e.target.value || null)}
-      />
+      <>
+        <input
+          className="input-editable sys-control"
+          type="date"
+          aria-label={label}
+          value={fields[key]?.slice(0, 10) ?? ""}
+          onChange={(e) => set(key, e.target.value || null)}
+        />
+        <span className="sys-value sys-print-value">
+          {displayDate(fields[key])}
+        </span>
+      </>
     ) : (
-      displayDate(fields[key])
+      <span className="sys-value">{displayDate(fields[key])}</span>
     );
+  const field = (label: string, value: ReactNode) => (
+    <div className="sys-field">
+      <span className="sys-field-label">{label}</span>
+      {value}
+    </div>
+  );
+  const fixed = (value?: string | null) => (
+    <span className="sys-value">{value ?? ""}</span>
+  );
   const renderRow = (r: OrganismRow): ReactNode => {
     const quantitative = template.chapter === "USP_61";
     const def = template.organisms.find((o) => o.key === r.key);
@@ -430,13 +529,11 @@ export function SystemSuitabilitySheet({
     </div>
   );
   return (
-    <article
-      className={`sys-sheet ${editing ? "sys-editing" : ""} ${topActions ? "sys-update-sheet" : ""}`}
-    >
+    <article className="sys-sheet relative shadow print:shadow-none">
       <style>
         {bulkPrint
           ? PRINT_AND_REPORT_STYLES.replace(
-              "@page{size:A4 portrait;margin:12mm}",
+              "@page { size:A4 portrait; margin:6mm 10mm 12mm 10mm; }",
               "",
             )
           : PRINT_AND_REPORT_STYLES}
@@ -450,64 +547,75 @@ export function SystemSuitabilitySheet({
         <div>
           Email: <span className="sys-email">lab@omegabiochem.com</span>
         </div>
+        <div className="sys-title-row">
+          <div className="sys-number text-left">
+            {header.sourceFormNumber || ""}
+          </div>
+          <h2 className="sys-title">
+            {(formPreview
+              ? template.title.replace("Report", "Form")
+              : template.title
+            ).toUpperCase()}
+          </h2>
+          <div className="sys-number text-right">
+            {header.loginNumber || ""}
+          </div>
+        </div>
       </header>
-      <h2 className="sys-title">
-        {(formPreview
-          ? template.title.replace("Report", "Form")
-          : template.title
-        ).toUpperCase()}
-      </h2>
-      <table className="sys-info">
+      <table className="sys-info" aria-label="Sample and testing information">
         <colgroup>
           <col style={{ width: "50%" }} />
           <col style={{ width: "50%" }} />
         </colgroup>
         <tbody>
           <tr>
-            <td>
-              <span className="sys-field-label">CLIENT:</span>{" "}
-              <span>{header.client || ""}</span>
-            </td>
-            <td>
-              <span className="sys-field-label">LOT #:</span>{" "}
-              <span>{header.lotNo || ""}</span>
-            </td>
+            <td>{field("CLIENT:", fixed(header.client))}</td>
+            <td>{field("LOT #:", fixed(header.lotNo))}</td>
           </tr>
           <tr>
             <td colSpan={2}>
               <div className="sys-description">
                 <span className="sys-field-label">DESCRIPTION:</span>{" "}
-                <span>{header.description || ""}</span>
+                {fixed(header.description)}
               </div>
             </td>
           </tr>
           <tr>
             <td>
-              <span className="sys-field-label">TEST REF:</span>{" "}
-              {text(fields.testReference, "Test reference", (v) =>
-                set("testReference", v),
+              {field(
+                "TEST REF:",
+                text(fields.testReference, "Test reference", (v) =>
+                  set("testReference", v),
+                ),
               )}
             </td>
             <td>
-              <span className="sys-field-label">SOP #:</span>{" "}
-              {text(fields.testSopNo, "SOP number", (v) => set("testSopNo", v))}
+              {field(
+                "SOP #:",
+                text(fields.testSopNo, "SOP number", (v) =>
+                  set("testSopNo", v),
+                ),
+              )}
             </td>
           </tr>
           <tr>
+            <td>{field("DATE TESTED:", date("dateTested", "Date tested"))}</td>
             <td>
-              <span className="sys-field-label">DATE TESTED:</span>{" "}
-              {date("dateTested", "Date tested")}
-            </td>
-            <td>
-              <span className="sys-field-label">DATE COMPLETED:</span>{" "}
-              {date("dateCompleted", "Date completed")}
+              {field(
+                "DATE COMPLETED:",
+                date("dateCompleted", "Date completed"),
+              )}
             </td>
           </tr>
         </tbody>
       </table>
-      <table className="sys-organisms">
+      <h3 className="sys-result-heading">SYSTEM SUITABILITY TEST RESULTS:</h3>
+      <table
+        className="sys-organisms"
+        aria-label="System Suitability test results"
+      >
         <colgroup>
-          {[25, 14, 17, 14, 15, 15].map((w, i) => (
+          {[25, 13, 14, 16, 16, 16].map((w, i) => (
             <col key={i} style={{ width: `${w}%` }} />
           ))}
         </colgroup>
@@ -558,21 +666,23 @@ export function SystemSuitabilitySheet({
           "Pending"
         )}
       </div>
-      {(editing || fields.comments) && (
-        <div className="sys-comments">
-          <strong className="sys-field-label">Comments:</strong>
-          {editing ? (
+      <div className="sys-comments">
+        <div className="sys-field-label mb-1">Comments:</div>
+        {editing ? (
+          <>
             <textarea
+              className="input-editable sys-control"
               aria-label="Comments"
               value={fields.comments}
               maxLength={5000}
               onChange={(e) => set("comments", e.target.value)}
             />
-          ) : (
-            <div className="sys-value">{fields.comments}</div>
-          )}
-        </div>
-      )}
+            <div className="sys-value sys-print-value">{fields.comments}</div>
+          </>
+        ) : (
+          <div className="sys-value">{fields.comments}</div>
+        )}
+      </div>
       <section className="sys-footer">
         <div className="sys-denotes">
           <strong className="sys-field-label">
@@ -755,7 +865,7 @@ export function SystemSuitabilityEditor({
     }
   };
   const actions = (
-    <div className="no-print sys-no-print mb-4 flex justify-end gap-2">
+    <div className="no-print sys-no-print mb-4 flex justify-end gap-2 text-sm">
       {!embedded && (
         <button
           type="button"
@@ -816,6 +926,7 @@ export function SystemSuitabilityEditor({
             description: report?.description ?? source?.description,
             lotNo: report?.lotNo ?? source?.lotNo,
             loginNumber: report?.reportNumber,
+            sourceFormNumber: report?.sourceFormNumber ?? source?.formNumber,
             reportId: report?.id,
             status: report?.status || "DRAFT",
             testedBy: report?.testedBy,
@@ -1323,7 +1434,7 @@ export function SystemSuitabilitySigning({
     }
   };
   return (
-    <div className="no-print sys-no-print mt-4 flex flex-wrap items-center gap-2">
+    <div className="no-print sys-no-print mx-auto mt-4 flex max-w-[800px] flex-wrap items-center gap-2 text-sm">
       {!action ? (
         <>
           <button
@@ -1562,6 +1673,7 @@ export function SystemSuitabilityReadOnlySheet({
         description: report.description,
         lotNo: report.lotNo,
         loginNumber: report.reportNumber,
+        sourceFormNumber: report.sourceFormNumber,
         reportId: report.id,
         status: report.status,
         testedBy: report.testedBy,
@@ -1696,7 +1808,7 @@ export function SystemSuitabilityAttachments({
         <button
           type="button"
           onClick={() => setRefresh((v) => v + 1)}
-          className="rounded-lg border px-3 py-1.5 text-xs font-semibold hover:bg-slate-50"
+          className="rounded-md border px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-60"
           disabled={loading}
         >
           Refresh
@@ -1763,15 +1875,21 @@ export function SystemSuitabilityAttachments({
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex flex-wrap items-center justify-between gap-2 border-b p-2">
-                <span className="break-all text-sm font-semibold">
-                  {selected.filename}
-                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold">Preview</div>
+                  <div
+                    className="truncate text-xs text-slate-600"
+                    title={selected.filename}
+                  >
+                    {selected.filename}
+                  </div>
+                </div>
                 <div className="flex gap-2">
                   {previewUrl && (
                     <a
                       href={previewUrl}
                       download={selected.filename}
-                      className="rounded-lg border px-3 py-1.5 text-xs font-semibold hover:bg-slate-50"
+                      className="rounded-md border px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-60"
                     >
                       Download
                     </a>
@@ -1779,7 +1897,7 @@ export function SystemSuitabilityAttachments({
                   <button
                     type="button"
                     onClick={() => setSelected(null)}
-                    className="rounded-lg border px-3 py-1.5 text-xs hover:bg-slate-50"
+                    className="rounded border px-2 py-1 text-sm hover:bg-slate-50"
                   >
                     Close
                   </button>
@@ -1816,6 +1934,42 @@ export function SystemSuitabilityAttachments({
           document.body,
         )}
     </section>
+  );
+}
+
+export function SystemSuitabilityPaneSwitcher({
+  pane,
+  onChange,
+  disabled = false,
+  actions,
+  showTabs = true,
+}: {
+  pane: SuitabilityPane;
+  onChange: (pane: SuitabilityPane) => void;
+  disabled?: boolean;
+  actions?: ReactNode;
+  showTabs?: boolean;
+}) {
+  return (
+    <div className="no-print sys-no-print sticky top-0 z-40 mx-auto mb-3 flex max-w-[800px] flex-wrap items-center justify-between gap-2 border-b border-black/20 bg-white/95 px-4 backdrop-blur">
+      {showTabs && (
+        <div className="flex items-center gap-2 py-2">
+          {(["FORM", "REPORT", "ATTACHMENTS"] as SuitabilityPane[]).map((p) => (
+            <button
+              key={p}
+              type="button"
+              disabled={disabled}
+              aria-pressed={pane === p}
+              onClick={() => onChange(p)}
+              className={`rounded-full px-3 py-1 text-sm transition disabled:opacity-60 ${pane === p ? "bg-blue-600 text-white" : "text-slate-700 hover:bg-slate-100"}`}
+            >
+              {p === "FORM" ? "Form" : p === "REPORT" ? "Report" : "Attachment"}
+            </button>
+          ))}
+        </div>
+      )}
+      {actions}
+    </div>
   );
 }
 
@@ -1873,70 +2027,53 @@ export function SystemSuitabilityViewer({
     );
   return (
     <div className="min-w-0">
-      {!hideActions && (
-        <div className="no-print sys-no-print mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-slate-50 px-4 py-3">
-          <span className="text-sm font-semibold text-slate-900">
-            {report.reportNumber} · {report.chapter.replace("_", " ")}
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => window.print()}
-              disabled={
-                activePane === "ATTACHMENTS" ||
-                (activePane === "FORM" && !sourceState?.data)
-              }
-              className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-semibold hover:bg-slate-200 disabled:opacity-50"
-            >
-              Print
-            </button>
-            {canEdit && (
-              <button
-                type="button"
-                onClick={() =>
-                  navigate(
-                    `/reports/system-suitability/${report.id}/edit${returnQuery}`,
-                  )
-                }
-                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
-              >
-                Update
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() =>
-                onClose
-                  ? onClose()
-                  : navigate(returnTo || "/reports/system-suitability")
-              }
-              className="rounded-lg border bg-white px-3 py-1.5 text-sm hover:bg-slate-50"
-            >
-              Close
-            </button>
-          </div>
-        </div>
-      )}
-      {showSwitcher && (
-        <div className="no-print sys-no-print mb-3 flex justify-center">
-          <div className="inline-flex items-center rounded-full border border-slate-300 bg-white p-1 shadow-sm">
-            {(["FORM", "REPORT", "ATTACHMENTS"] as SuitabilityPane[]).map(
-              (p) => (
+      {(showSwitcher || !hideActions) && (
+        <SystemSuitabilityPaneSwitcher
+          pane={activePane}
+          onChange={selectPane}
+          showTabs={showSwitcher}
+          actions={
+            !hideActions ? (
+              <div className="ml-auto flex flex-wrap items-center gap-2">
                 <button
-                  key={p}
                   type="button"
-                  aria-pressed={activePane === p}
-                  onClick={() => selectPane(p)}
-                  className={`rounded-full px-4 py-1.5 text-xs font-semibold transition-all duration-200 ${activePane === p ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-slate-100 hover:text-blue-600"}`}
+                  onClick={() => window.print()}
+                  disabled={
+                    activePane === "ATTACHMENTS" ||
+                    (activePane === "FORM" && !sourceState?.data)
+                  }
+                  className="rounded-md border px-3 py-1 text-sm hover:bg-slate-100 disabled:opacity-60"
                 >
-                  {p === "ATTACHMENTS"
-                    ? "Attachments"
-                    : p[0] + p.slice(1).toLowerCase()}
+                  Print
                 </button>
-              ),
-            )}
-          </div>
-        </div>
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigate(
+                        `/reports/system-suitability/${report.id}/edit${returnQuery}`,
+                      )
+                    }
+                    className="rounded-md border bg-blue-600 px-3 py-1 text-sm text-white hover:bg-blue-700"
+                  >
+                    Update
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onClose
+                      ? onClose()
+                      : navigate(returnTo || "/reports/system-suitability")
+                  }
+                  className="rounded-md border px-3 py-1 text-sm hover:bg-slate-100"
+                >
+                  Close
+                </button>
+              </div>
+            ) : undefined
+          }
+        />
       )}
       {activePane === "ATTACHMENTS" ? (
         <SystemSuitabilityAttachments key={report.id} reportId={report.id} />
