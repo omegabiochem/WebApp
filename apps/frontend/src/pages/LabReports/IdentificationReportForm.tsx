@@ -1,3 +1,11 @@
+import {
+  LAB_FIELD_STYLES,
+  labFieldState,
+  useLabResolvedAnimation,
+  type LabCorrection,
+  type LabSignatureButtons,
+  labSignatureButtons,
+} from "./SystemSuitability60ReportForm";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useBlocker } from "react-router-dom";
 import { api } from "../../lib/api";
@@ -5,7 +13,7 @@ import * as QRCode from "qrcode";
 import pjla from "../../assets/pjla.png";
 import ilacmra from "../../assets/ilacmra.png";
 
-export const ID_BASE = "/identification-reports";
+export const ID_BASE = "/reports/identification";
 export type IdentificationSource = {
   id: string;
   formNumber: string;
@@ -31,6 +39,11 @@ export type IdentificationFields = {
   comments: string;
 };
 export type IdentificationReport = IdentificationFields & {
+  corrections?: LabCorrection[];
+  testedBy?: string | null;
+  testedDate?: string | null;
+  reviewedBy?: string | null;
+  reviewedDate?: string | null;
   id: string;
   reportNumber: string;
   sourceReportId: string;
@@ -115,12 +128,15 @@ export function IdentificationReportSheet({
   fields,
   onChange,
   actions,
+  signatureButtons,
 }: {
   report: IdentificationReport;
   fields: IdentificationFields;
   onChange?: (v: IdentificationFields) => void;
   actions?: ReactNode;
+  signatureButtons?: LabSignatureButtons;
 }) {
+  const animating = useLabResolvedAnimation(report.corrections);
   const input = (
     key: keyof IdentificationFields,
     label: string,
@@ -129,28 +145,70 @@ export function IdentificationReportSheet({
   ) => {
     const value = fields[key];
     const displayed = date ? fmt(value) : value;
-    if (!onChange) return <span className="id-value">{displayed}</span>;
+    const required = key !== "comments";
+    const missing = !!onChange && required && !value.trim();
+    const invalidDate =
+      !!onChange &&
+      key === "dateCompleted" &&
+      !!fields.dateCompleted &&
+      !!fields.dateTested &&
+      fields.dateCompleted < fields.dateTested;
+    const cls = labFieldState(
+      report.corrections,
+      key,
+      missing || invalidDate,
+      animating,
+    );
+    const notes = (report.corrections || []).filter(
+      (c) => c.fieldKey === key && c.status === "OPEN",
+    );
+    const note =
+      notes.length || missing || invalidDate ? (
+        <span
+          className="no-print id-no-print lab-required-label block"
+          title={notes.map((c) => c.message).join("; ")}
+        >
+          {notes.length
+            ? "Correction requested"
+            : invalidDate
+              ? "Date cannot precede testing"
+              : "Required"}
+        </span>
+      ) : null;
+    if (!onChange)
+      return (
+        <span data-lab-field={key} className={`id-value ${cls}`}>
+          {displayed || "\u00a0"}
+        </span>
+      );
     const update = (v: string) => onChange({ ...fields, [key]: v });
     return (
       <>
-        {multi ? (
-          <textarea
-            className="input-editable id-control"
-            aria-label={label}
-            maxLength={key === "comments" ? 4000 : 1000}
-            value={value}
-            onChange={(e) => update(e.target.value)}
-          />
-        ) : (
-          <input
-            className="input-editable id-control"
-            aria-label={label}
-            type={date ? "date" : "text"}
-            maxLength={250}
-            value={value}
-            onChange={(e) => update(e.target.value)}
-          />
-        )}
+        <span className="lab-control-wrap">
+          {multi ? (
+            <textarea
+              className={`input-editable id-control ${cls}`}
+              required={required}
+              aria-invalid={missing || invalidDate}
+              aria-label={label}
+              maxLength={key === "comments" ? 4000 : 1000}
+              value={value}
+              onChange={(e) => update(e.target.value)}
+            />
+          ) : (
+            <input
+              className={`input-editable id-control ${cls}`}
+              required={required}
+              aria-invalid={missing || invalidDate}
+              aria-label={label}
+              type={date ? "date" : "text"}
+              maxLength={250}
+              value={value}
+              onChange={(e) => update(e.target.value)}
+            />
+          )}
+        </span>
+        {note}
         <span className="id-value id-print-value">{displayed}</span>
       </>
     );
@@ -168,17 +226,23 @@ export function IdentificationReportSheet({
     <div className="p-2">
       <div className="id-sign-row">
         <span className="id-label">{label}:</span>
-        <span className="id-sign-line" />
+        <span className="id-sign-line">
+          {label === "TESTED BY"
+            ? report.testedBy || signatureButtons?.tested
+            : report.reviewedBy || signatureButtons?.reviewed}
+        </span>
       </div>
       <div className="id-sign-row">
         <span className="id-label">DATE:</span>
-        <span className="id-sign-line" />
+        <span className="id-sign-line">
+          {fmt(label === "TESTED BY" ? report.testedDate : report.reviewedDate)}
+        </span>
       </div>
     </div>
   );
   return (
     <article className="id-sheet relative shadow print:shadow-none">
-      <style>{STYLES}</style>
+      <style>{STYLES + LAB_FIELD_STYLES}</style>
       {actions && <div className="no-print id-no-print mb-4">{actions}</div>}
       <header className="mb-2 text-center">
         <div
@@ -306,7 +370,7 @@ export function IdentificationReportSheet({
           {input("comments", "Comments", false, true)}
         </div>
       </div>
-      <section className="id-signatures" aria-label="Physical signature lines">
+      <section className="id-signatures" aria-label="Signatures">
         {signature("TESTED BY")}
         {signature("REVIEWED BY")}
       </section>
@@ -320,7 +384,11 @@ export function IdentificationReportSheet({
           <div>
             This report is confidential and intended only for the recipient.
           </div>
-          <div>Status: Not released • Physical signatures required</div>
+          <div>
+            {report.status === "VOID"
+              ? "VOID — NOT VALID"
+              : `Status: ${report.status.replace(/_/g, " ")}`}
+          </div>
         </div>
         <div className="flex min-w-0 items-end gap-3">
           <div className="min-w-0 break-words text-right text-[11px] leading-tight">
@@ -379,6 +447,13 @@ function LeaveGuard({ dirty }: { dirty: boolean }) {
     }
   }, [blocker]);
   return null;
+}
+export function identificationComplete(r: IdentificationReport) {
+  const fields = identificationFields(r);
+  return (
+    Object.entries(fields).every(([k, v]) => k === "comments" || !!v.trim()) &&
+    fields.dateCompleted >= fields.dateTested
+  );
 }
 export default function IdentificationReportForm({
   report,
@@ -453,6 +528,14 @@ export default function IdentificationReportForm({
       <IdentificationReportSheet
         report={report}
         fields={fields}
+        signatureButtons={labSignatureButtons(
+          "ID",
+          report,
+          identificationComplete(report),
+          onSaved,
+          dirty || busy,
+          onBusyChange,
+        )}
         onChange={busy ? undefined : setFields}
         actions={
           <>

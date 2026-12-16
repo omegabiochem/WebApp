@@ -1,7 +1,11 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
-import { FormType, Prisma, UserRole } from '@prisma/client';
+import { FormType, Prisma, ReportStatus, UserRole } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
-import { DashboardReportSyncService } from '../dashboard-report-sync.service.js';
+import {
+  DashboardReportSyncService,
+  repairSystemSuitabilityDashboard,
+  SYS_DASHBOARD_SOURCE,
+} from '../dashboard-report-sync.service.js';
 // import {
 //   CHEMISTRY_ALLOWED_STATUSES,
 //   MICRO_ALLOWED_STATUSES,
@@ -112,6 +116,13 @@ function getFormTypesFromQuery(form?: string): FormType[] {
     case 'APE':
       return ['APE'];
 
+    case 'SYS':
+    case 'SYSTEM_SUITABILITY':
+      return ['SYSTEM_SUITABILITY'];
+    case 'ID':
+    case 'ID_REPORT':
+      return [];
+
     case 'CHEMISTRY':
     case 'CHEMISTRY_MIX':
       return ['CHEMISTRY_MIX'];
@@ -126,6 +137,7 @@ function getFormTypesFromQuery(form?: string): FormType[] {
         'MICRO_MIX_WATER',
         'STERILITY',
         'APE',
+        'SYSTEM_SUITABILITY',
         'CHEMISTRY_MIX',
         'COA',
       ];
@@ -205,11 +217,17 @@ export class AdminDashboardService {
     const sort: Prisma.SortOrder = query.sort === 'asc' ? 'asc' : 'desc';
 
     const formTypes = getFormTypesFromQuery(form);
+    const includeId = ['ALL', 'ID', 'ID_REPORT'].includes(form);
+    if (formTypes.includes('SYSTEM_SUITABILITY')) {
+      await repairSystemSuitabilityDashboard(this.prisma);
+    }
 
     const where: Prisma.DashboardReportWhereInput = {
-      formType: {
-        in: formTypes,
-      },
+      formType: { in: formTypes },
+      OR: [
+        { formType: { not: 'SYSTEM_SUITABILITY' } },
+        { formType: 'SYSTEM_SUITABILITY', sourceType: SYS_DASHBOARD_SOURCE },
+      ],
     };
 
     // const allowedStatuses = getAllowedStatusesForFormTypes(formTypes);
@@ -278,6 +296,10 @@ export class AdminDashboardService {
         OR: [
           { formNumber: { contains: reportSearch, mode: 'insensitive' } },
           { reportNumber: { contains: reportSearch, mode: 'insensitive' } },
+          {
+            formType: 'SYSTEM_SUITABILITY',
+            searchableText: { contains: reportSearch, mode: 'insensitive' },
+          },
         ],
       });
     }
@@ -306,6 +328,125 @@ export class AdminDashboardService {
     const hasFormRange = !!query.formFrom || !!query.formTo;
     const hasReportRange = !!query.reportFrom || !!query.reportTo;
 
+    // ID lives outside Report/DashboardReport, so no client or billing projection is created.
+    const idWhere: Prisma.IdentificationReportWhereInput = {};
+    const idAnd: Prisma.IdentificationReportWhereInput[] = [];
+    const contains = (value: string) => ({
+      contains: value,
+      mode: 'insensitive' as const,
+    });
+    if (status !== 'ALL') {
+      if (Object.values(ReportStatus).includes(status as ReportStatus))
+        idAnd.push({ status: status as ReportStatus });
+      else idAnd.push({ id: { in: [] } });
+    }
+    if (q && !['identification', 'id'].some((v) => v.includes(q)))
+      idAnd.push({
+        OR: [
+          ...Object.values(ReportStatus)
+            .filter(
+              (value) =>
+                value.toLowerCase().includes(q) ||
+                value.toLowerCase().replace(/_/g, ' ').includes(q),
+            )
+            .map((value) => ({ status: value })),
+          { client: contains(q) },
+          { clientCode: contains(q) },
+          { description: contains(q) },
+          { lotNo: contains(q) },
+          { formulaNo: contains(q) },
+          { reportNumber: contains(q) },
+          { sourceFormNumber: contains(q) },
+          { sourceReportNumber: contains(q) },
+          { comments: contains(q) },
+          { idKit: contains(q) },
+          { gramStain: contains(q) },
+          { result: contains(q) },
+          { confidenceLevel: contains(q) },
+          { testReference: contains(q) },
+          { idKitLotNo: contains(q) },
+          { orderNo: contains(q) },
+          { testedBy: contains(q) },
+          { reviewedBy: contains(q) },
+        ],
+      });
+    if (client)
+      idAnd.push({
+        OR: [{ client: contains(client) }, { clientCode: contains(client) }],
+      });
+    if (reportSearch)
+      idAnd.push({
+        OR: [
+          { reportNumber: contains(reportSearch) },
+          { sourceFormNumber: contains(reportSearch) },
+          { sourceReportNumber: contains(reportSearch) },
+        ],
+      });
+    const gte = parseDateStart(query.from),
+      lte = parseDateEnd(query.to);
+    if (gte || lte) {
+      if (dateField === 'dateReceived') idAnd.push({ id: { in: [] } });
+      else
+        idAnd.push({
+          [dateField]: { ...(gte ? { gte } : {}), ...(lte ? { lte } : {}) },
+        });
+    }
+    if (idAnd.length) idWhere.AND = idAnd;
+    const idRecords = includeId
+      ? await this.prisma.identificationReport.findMany({ where: idWhere })
+      : [];
+    const idRows = idRecords.map((r) => ({
+      id: r.id,
+      sourceId: r.id,
+      sourceType: 'ID_REPORT',
+      formType: 'ID_REPORT',
+      formNumber: r.sourceFormNumber,
+      reportNumber: r.reportNumber,
+      clientCode: r.clientCode,
+      client: r.client,
+      description: r.description,
+      lotNo: r.lotNo,
+      formulaNo: r.formulaNo,
+      dateSent: r.dateSent,
+      dateTested: r.dateTested,
+      dateReceived: null,
+      dateCompleted: r.dateCompleted,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+      comments: r.comments,
+      status: r.status,
+      version: r.version,
+      prefix: 'ID',
+      typeOfTest: 'Identification',
+      testSopNo: r.testReference,
+      sourceLockedAt: r.lockedAt,
+      detailStatus: r.status,
+      testedBy: r.testedBy,
+      reviewedBy: r.reviewedBy,
+      sourceCreatedBy: r.createdBy,
+      createdBy: r.createdBy,
+    }));
+    // Same PostgreSQL null ordering, then ID tie-breaker.
+    const compare = (a: any, b: any) => {
+      const av = a[dateField],
+        bv = b[dateField];
+      if (av == null && bv != null) return sort === 'asc' ? 1 : -1;
+      if (bv == null && av != null) return sort === 'asc' ? -1 : 1;
+      const c =
+        av == null
+          ? 0
+          : av instanceof Date
+            ? +av - +bv
+            : String(av) < String(bv)
+              ? -1
+              : String(av) > String(bv)
+                ? 1
+                : 0;
+      return (
+        (sort === 'asc' ? c : -c) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      );
+    };
+
     // Numeric form/report sequence filters retain their original semantics.
     // These need indexed numeric columns for further optimization.
     if (
@@ -316,12 +457,11 @@ export class AdminDashboardService {
        * Load all rows matching the active filters first.
        * Priority ordering must happen before pagination.
        */
-      const allRows = await this.prisma.dashboardReport.findMany({
+      const legacyRows = await this.prisma.dashboardReport.findMany({
         where,
-        orderBy: {
-          [dateField]: sort,
-        } as any,
+        orderBy: [{ [dateField]: sort }, { id: 'asc' }] as any,
       });
+      const allRows = [...legacyRows, ...idRows].sort(compare);
 
       /*
        * Apply optional form/report number range.
@@ -449,63 +589,89 @@ export class AdminDashboardService {
       this.prisma.dashboardReport.findMany({ where: pinnedWhere }),
       this.prisma.dashboardReport.count({ where: normalWhere }),
     ]);
-    // Pinned rows are intentionally few, and retain the order chosen by user.
-    pinnedRows.sort(
-      (a, b) =>
-        (pinOrder.get(String(a.sourceId)) ?? Number.MAX_SAFE_INTEGER) -
-        (pinOrder.get(String(b.sourceId)) ?? Number.MAX_SAFE_INTEGER),
+    // Merge ID rows into the same mutually exclusive priority tiers before paging.
+    const idCorrections = idRows.filter(
+      (r) =>
+        isCorrectionPriorityStatus(r.status) &&
+        !discardedCorrectionSet.has(r.sourceId),
     );
-    const total = correctionCount + pinnedRows.length + normalCount;
+    const idCorrectionSet = new Set(idCorrections.map((r) => r.sourceId));
+    const idPins = idRows.filter(
+      (r) => !idCorrectionSet.has(r.sourceId) && pinOrder.has(r.sourceId),
+    );
+    const idNormal = idRows.filter(
+      (r) => !idCorrectionSet.has(r.sourceId) && !pinOrder.has(r.sourceId),
+    );
+    const combinedPins = [...pinnedRows, ...idPins].sort(
+      (a, b) =>
+        (pinOrder.get(a.sourceId) ?? Number.MAX_SAFE_INTEGER) -
+        (pinOrder.get(b.sourceId) ?? Number.MAX_SAFE_INTEGER),
+    );
+    const combinedCorrectionCount = correctionCount + idCorrections.length;
+    const combinedNormalCount = normalCount + idNormal.length;
+    const total =
+      combinedCorrectionCount + combinedPins.length + combinedNormalCount;
     const totalPages = Math.max(1, Math.ceil(total / perPage));
     const safePage = Math.min(page, totalPages);
     const offset = (safePage - 1) * perPage;
+    const pageEnd = offset + perPage;
     const orderBy = [
       { [dateField]: sort },
       { id: 'asc' },
     ] as Prisma.DashboardReportOrderByWithRelationInput[];
-
-    let remaining = perPage;
-    const rows: typeof pinnedRows = [];
-
-    const correctionOffset = Math.min(offset, correctionCount);
-    if (correctionOffset < correctionCount) {
-      const take = Math.min(remaining, correctionCount - correctionOffset);
-      rows.push(
-        ...(await this.prisma.dashboardReport.findMany({
-          where: correctionWhere,
+    const rows: Array<(typeof combinedPins)[number]> = [];
+    // Only fetch the legacy prefix needed to merge this page when ID rows exist.
+    // For legacy-only tiers preserve efficient database skip/take.
+    const readTier = async (
+      tierWhere: Prisma.DashboardReportWhereInput,
+      extra: typeof idRows,
+      legacyCount: number,
+      tierOffset: number,
+      tierCount: number,
+    ) => {
+      const from = Math.max(0, offset - tierOffset);
+      const to = Math.min(tierCount, pageEnd - tierOffset);
+      if (from >= to) return [];
+      if (!extra.length)
+        return this.prisma.dashboardReport.findMany({
+          where: tierWhere,
           orderBy,
-          skip: correctionOffset,
-          take,
-        })),
-      );
-      remaining -= take;
-    }
-
-    const pinsOffset = Math.min(
-      Math.max(0, offset - correctionCount),
-      pinnedRows.length,
-    );
-    if (remaining > 0 && pinsOffset < pinnedRows.length) {
-      const pagePins = pinnedRows.slice(pinsOffset, pinsOffset + remaining);
-      rows.push(...pagePins);
-      remaining -= pagePins.length;
-    }
-
-    if (remaining > 0) {
-      const normalOffset = Math.max(
+          skip: from,
+          take: to - from,
+        });
+      const legacy = legacyCount
+        ? await this.prisma.dashboardReport.findMany({
+            where: tierWhere,
+            orderBy,
+            take: Math.min(to, legacyCount),
+          })
+        : [];
+      return [...legacy, ...extra].sort(compare).slice(from, to);
+    };
+    rows.push(
+      ...(await readTier(
+        correctionWhere,
+        idCorrections,
+        correctionCount,
         0,
-        offset - correctionCount - pinnedRows.length,
-      );
-      rows.push(
-        ...(await this.prisma.dashboardReport.findMany({
-          where: normalWhere,
-          orderBy,
-          skip: normalOffset,
-          take: remaining,
-        })),
-      );
-    }
-
+        combinedCorrectionCount,
+      )),
+    );
+    const pinFrom = Math.max(0, offset - combinedCorrectionCount);
+    const pinTo = Math.min(
+      combinedPins.length,
+      pageEnd - combinedCorrectionCount,
+    );
+    if (pinFrom < pinTo) rows.push(...combinedPins.slice(pinFrom, pinTo));
+    rows.push(
+      ...(await readTier(
+        normalWhere,
+        idNormal,
+        normalCount,
+        combinedCorrectionCount + combinedPins.length,
+        combinedNormalCount,
+      )),
+    );
     return {
       rows: rows.map(mapDashboardRow),
       total,

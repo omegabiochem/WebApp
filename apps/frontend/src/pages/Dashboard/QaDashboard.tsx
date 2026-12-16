@@ -45,6 +45,25 @@ import ApeReport from "../LabReports/ApeReport";
 import ApeValidationReportView from "../LabReports/ApeValidationReportView";
 import ApeReportView from "../LabReports/ApeReportView";
 import { socket } from "../../lib/socket";
+import {
+  getSuitability,
+  loadSuitabilitySourceForm,
+  type SuitabilityReport,
+  type SuitabilitySourceForm,
+} from "../LabReports/SystemSuitability60ReportForm";
+import {
+  SystemSuitabilityDashboardSheet,
+  SystemSuitabilityWorkspaceReport,
+} from "../LabReports/SystemSuitability60ReportFormView";
+
+import {
+  getIdentification,
+  type IdentificationReport,
+} from "../LabReports/IdentificationReportForm";
+import {
+  IdentificationDashboardSheet,
+  IdentificationWorkspaceReport,
+} from "../LabReports/IdentificationReportFormView";
 
 // ---------------------------------
 // Types
@@ -239,6 +258,35 @@ const QA_STERILITY_STATUSES: DashboardStatus[] = [
   "CHANGE_REQUESTED",
 ];
 
+const QA_SYS_ID_STATUSES: DashboardStatus[] = [
+  "ALL",
+  "UNDER_TESTING_REVIEW",
+  "UNDER_CLIENT_REVIEW",
+  "UNDER_QA_REVIEW",
+  "UNDER_ADMIN_REVIEW",
+  "APPROVED",
+  "VOID",
+  "LOCKED",
+  "CORRECTION_REQUESTED",
+  "CHANGE_REQUESTED",
+];
+const QA_ALL_REPORT_STATUSES = Array.from(
+  new Set<DashboardStatus>([...QA_MICRO_STATUSES, ...QA_SYS_ID_STATUSES]),
+);
+const isSys = (r: Pick<Report, "formType">) =>
+  r.formType === "SYSTEM_SUITABILITY";
+const isId = (r: Pick<Report, "formType">) => r.formType === "ID_REPORT";
+const isInternalReport = (r: Pick<Report, "formType">) => isSys(r) || isId(r);
+const LAB_REQUEST_STATUSES = new Set([
+  "UNDER_TESTING_REVIEW",
+  "UNDER_QA_REVIEW",
+  "UNDER_QA_FINAL_REVIEW",
+  "UNDER_ADMIN_REVIEW",
+  "UNDER_CLIENT_REVIEW",
+  "APPROVED",
+  "FINAL_APPROVED",
+]);
+
 // ---------------------------------
 // Utilities
 // ---------------------------------
@@ -302,25 +350,136 @@ function BulkPrintAreaQA({
   onAfterPrint: () => void;
   printPane?: "FORM" | "REPORT";
 }) {
-  if (!reports.length) return null;
-
+  const [sysPrint, setSysPrint] = useState<Record<
+    string,
+    { report: SuitabilityReport; sourceForm?: SuitabilitySourceForm }
+  > | null>(null);
+  const [idPrint, setIdPrint] = useState<Record<
+    string,
+    { report: IdentificationReport; sourceForm?: SuitabilitySourceForm }
+  > | null>(null);
+  const resolvePrintPane = (r: Report): "FORM" | "REPORT" =>
+    printPane ??
+    (["DRAFT", "UNDER_DRAFT_REVIEW", "SUBMITTED_BY_CLIENT"].includes(
+      String(r.status),
+    )
+      ? "FORM"
+      : "REPORT");
+  const jobKey = reports
+    .map((r) => `${r.id}:${r.version}:${resolvePrintPane(r)}`)
+    .join("|");
+  const afterRef = React.useRef(onAfterPrint);
+  afterRef.current = onAfterPrint;
   const isSingle = reports.length === 1;
-
   React.useEffect(() => {
+    let active = true;
+    setSysPrint(null);
+    setIdPrint(null);
+    if (!reports.length) {
+      afterRef.current();
+      return;
+    }
+    const sourceRequests = new Map<string, Promise<SuitabilitySourceForm>>();
+    Promise.all(
+      reports.filter(isId).map(async (r) => {
+        const report = await getIdentification(r.id);
+        const sourceForm =
+          resolvePrintPane(r) === "FORM"
+            ? await loadSuitabilitySourceForm(report.sourceReportId)
+            : undefined;
+        return [r.id, { report, sourceForm }] as const;
+      }),
+    )
+      .then((rows) => {
+        if (active) setIdPrint(Object.fromEntries(rows));
+      })
+      .catch((e) => {
+        if (active) {
+          toast.error(e?.message || "Unable to load ID report for printing");
+          afterRef.current();
+        }
+      });
+    Promise.all(
+      reports.filter(isSys).map(async (r) => {
+        const report = await getSuitability(r.id);
+        let sourceForm: SuitabilitySourceForm | undefined;
+        if (resolvePrintPane(r) === "FORM") {
+          const id = report.parentReportId;
+          if (!sourceRequests.has(id))
+            sourceRequests.set(id, loadSuitabilitySourceForm(id));
+          sourceForm = await sourceRequests.get(id)!;
+        }
+        return [report.id, { report, sourceForm }] as const;
+      }),
+    )
+      .then((rows) => {
+        if (active) setSysPrint(Object.fromEntries(rows));
+      })
+      .catch((e) => {
+        if (active) {
+          toast.error(e?.message || "Unable to load SYS reports for printing");
+          afterRef.current();
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [jobKey]);
+  React.useEffect(() => {
+    if (!sysPrint || !idPrint) return;
     const tid = window.setTimeout(() => window.print(), 200);
-
-    const handleAfterPrint = () => onAfterPrint();
+    const handleAfterPrint = () => afterRef.current();
     window.addEventListener("afterprint", handleAfterPrint);
-
     return () => {
       clearTimeout(tid);
       window.removeEventListener("afterprint", handleAfterPrint);
     };
-  }, [reports, onAfterPrint]);
+  }, [sysPrint, idPrint]);
+  if (!reports.length || !sysPrint || !idPrint) return null;
 
   return (
     <div id="bulk-print-root" className="hidden print:block">
       {reports.map((r) => {
+        const paneToPrint =
+          printPane ??
+          (["DRAFT", "UNDER_DRAFT_REVIEW", "SUBMITTED_BY_CLIENT"].includes(
+            String(r.status),
+          )
+            ? "FORM"
+            : "REPORT");
+
+        if (isId(r)) {
+          const entry = idPrint[r.id];
+          return entry ? (
+            <div
+              key={r.id}
+              className={`report-page ${paneToPrint === "REPORT" ? "id-bulk-page" : ""}`}
+            >
+              <IdentificationDashboardSheet
+                report={entry.report}
+                sourceForm={entry.sourceForm}
+                pane={paneToPrint}
+              />
+            </div>
+          ) : null;
+        }
+        if (isSys(r)) {
+          const entry = sysPrint[r.id];
+          return entry ? (
+            <div
+              key={r.id}
+              className={`report-page ${paneToPrint === "REPORT" ? "sys-bulk-page" : ""}`}
+            >
+              <SystemSuitabilityDashboardSheet
+                report={entry.report}
+                sourceForm={entry.sourceForm}
+                bulkPrint
+                pane={paneToPrint}
+              />
+            </div>
+          ) : null;
+        }
+
         if (r.formType === "MICRO_MIX") {
           return (
             <div key={r.id} className="report-page">
@@ -330,7 +489,7 @@ function BulkPrintAreaQA({
                 showSwitcher={false}
                 isBulkPrint={true}
                 isSingleBulk={isSingle}
-                pane={printPane}
+                pane={paneToPrint}
               />
             </div>
           );
@@ -345,11 +504,12 @@ function BulkPrintAreaQA({
                 showSwitcher={false}
                 isBulkPrint={true}
                 isSingleBulk={isSingle}
-                pane={printPane}
+                pane={paneToPrint}
               />
             </div>
           );
         }
+
         if (r.formType === "STERILITY") {
           return (
             <div key={r.id} className="report-page">
@@ -359,7 +519,7 @@ function BulkPrintAreaQA({
                 showSwitcher={false}
                 isBulkPrint={true}
                 isSingleBulk={isSingle}
-                pane={printPane}
+                pane={paneToPrint}
               />
             </div>
           );
@@ -374,7 +534,7 @@ function BulkPrintAreaQA({
                 showSwitcher={false}
                 isBulkPrint={true}
                 isSingleBulk={isSingle}
-                pane={printPane}
+                pane={paneToPrint}
               />
             </div>
           );
@@ -389,7 +549,7 @@ function BulkPrintAreaQA({
                 showSwitcher={false}
                 isBulkPrint={true}
                 isSingleBulk={isSingle}
-                pane={printPane}
+                pane={paneToPrint}
               />
             </div>
           );
@@ -404,7 +564,7 @@ function BulkPrintAreaQA({
                 showSwitcher={false}
                 isBulkPrint={true}
                 isSingleBulk={isSingle}
-                pane={printPane}
+                pane={paneToPrint}
               />
             </div>
           );
@@ -467,10 +627,14 @@ type ReportFamily =
   | "MICRO_WATER"
   | "STERILITY"
   | "APE"
+  | "SYS"
+  | "ID"
   | "CHEMISTRY"
   | "COA";
 
 function getReportFamily(r: Report): ReportFamily {
+  if (isSys(r)) return "SYS";
+  if (isId(r)) return "ID";
   switch (r.formType) {
     case "MICRO_MIX":
       return "MICRO";
@@ -490,6 +654,7 @@ function getReportFamily(r: Report): ReportFamily {
 }
 
 function getStatusesForReportFamily(family: ReportFamily): string[] {
+  if (family === "SYS" || family === "ID") return []; // dedicated signed workflow only
   if (family === "CHEMISTRY" || family === "COA") {
     return QA_CHEM_STATUSES.filter((s) => s !== "ALL").map(String);
   }
@@ -503,6 +668,10 @@ function getStatusesForReportFamily(family: ReportFamily): string[] {
 
 function getReportFamilyLabel(family: ReportFamily | null) {
   switch (family) {
+    case "SYS":
+      return "SYS";
+    case "ID":
+      return "ID";
     case "MICRO":
       return "Micro";
     case "MICRO_WATER":
@@ -527,6 +696,8 @@ const DEFAULT_QA_FILTERS = {
     | "MICROWATER"
     | "STERILITY"
     | "APE"
+    | "SYS"
+    | "ID"
     | "CHEMISTRY"
     | "COA",
   statusFilter: "ALL" as DashboardStatus,
@@ -701,7 +872,15 @@ export default function QaDashboard() {
   const [dateTo, setDateTo] = useState(initialFilters.dateTo);
 
   const [formFilter, setFormFilter] = useState<
-    "ALL" | "MICRO" | "MICROWATER" | "STERILITY" | "APE" | "CHEMISTRY" | "COA"
+    | "ALL"
+    | "MICRO"
+    | "MICROWATER"
+    | "STERILITY"
+    | "APE"
+    | "SYS"
+    | "ID"
+    | "CHEMISTRY"
+    | "COA"
   >(initialFilters.formFilter);
 
   const [statusFilter, setStatusFilter] = useState<DashboardStatus>(
@@ -722,23 +901,48 @@ export default function QaDashboard() {
   const [reportNoTo, setReportNoTo] = useState(initialFilters.reportNoTo);
 
   // Debounce all typed query filters; input fields themselves remain immediate.
-  const typedFilters = [searchClient, searchReport, searchText,
-    formNoFrom, formNoTo, reportNoFrom, reportNoTo] as const;
-  const [debouncedTypedFilters, setDebouncedTypedFilters] = useState(typedFilters);
+  const typedFilters = [
+    searchClient,
+    searchReport,
+    searchText,
+    formNoFrom,
+    formNoTo,
+    reportNoFrom,
+    reportNoTo,
+  ] as const;
+  const [debouncedTypedFilters, setDebouncedTypedFilters] =
+    useState(typedFilters);
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedTypedFilters([
-        searchClient, searchReport, searchText,
-        formNoFrom, formNoTo, reportNoFrom, reportNoTo,
+        searchClient,
+        searchReport,
+        searchText,
+        formNoFrom,
+        formNoTo,
+        reportNoFrom,
+        reportNoTo,
       ]);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [searchClient, searchReport, searchText,
-      formNoFrom, formNoTo, reportNoFrom, reportNoTo]);
-  const [debouncedClient, debouncedReport, debouncedSearch,
-    debouncedFormFrom, debouncedFormTo,
-    debouncedReportFrom, debouncedReportTo] = debouncedTypedFilters;
-
+  }, [
+    searchClient,
+    searchReport,
+    searchText,
+    formNoFrom,
+    formNoTo,
+    reportNoFrom,
+    reportNoTo,
+  ]);
+  const [
+    debouncedClient,
+    debouncedReport,
+    debouncedSearch,
+    debouncedFormFrom,
+    debouncedFormTo,
+    debouncedReportFrom,
+    debouncedReportTo,
+  ] = debouncedTypedFilters;
 
   const [dateField, setDateField] = useState<
     "dateSent" | "dateTested" | "dateReceived" | "createdAt" | "updatedAt"
@@ -773,11 +977,15 @@ export default function QaDashboard() {
   );
 
   const statusOptions =
-    formFilter === "CHEMISTRY" || formFilter === "COA"
-      ? QA_CHEM_STATUSES
-      : formFilter === "STERILITY" || formFilter === "APE"
-        ? QA_STERILITY_STATUSES
-        : QA_MICRO_STATUSES;
+    formFilter === "ALL"
+      ? QA_ALL_REPORT_STATUSES
+      : formFilter === "SYS" || formFilter === "ID"
+        ? QA_SYS_ID_STATUSES
+        : formFilter === "CHEMISTRY" || formFilter === "COA"
+          ? QA_CHEM_STATUSES
+          : formFilter === "STERILITY" || formFilter === "APE"
+            ? QA_STERILITY_STATUSES
+            : QA_MICRO_STATUSES;
 
   const [numberRangeType, setNumberRangeType] = useState<"FORM" | "REPORT">(
     (initialFilters as any).numberRangeType || "FORM",
@@ -1080,11 +1288,23 @@ export default function QaDashboard() {
     null,
   );
 
+  const [workspaceLabSnapshots, setWorkspaceLabSnapshots] = useState<Report[]>(
+    [],
+  );
   const workspaceReports = useMemo(() => {
     const map = new Map<string, Report>();
 
+    workspaceLabSnapshots.forEach((r) => map.set(r.id, r));
     reports.forEach((r) => map.set(r.id, r));
-    Object.values(selectedReportsById).forEach((r) => map.set(r.id, r));
+    Object.values(selectedReportsById).forEach((r) => {
+      const current = map.get(r.id);
+      if (!isInternalReport(r) || !current || r.version > current.version)
+        map.set(r.id, r);
+    });
+    workspaceLabSnapshots.forEach((r) => {
+      const current = map.get(r.id);
+      if (!current || r.version > current.version) map.set(r.id, r);
+    });
 
     return workspaceIds
       .map((id) => map.get(id))
@@ -1095,7 +1315,7 @@ export default function QaDashboard() {
         reportNumber:
           r!.reportNumber != null ? String(r!.reportNumber) : undefined,
       }));
-  }, [workspaceIds, reports, selectedReportsById]);
+  }, [workspaceIds, reports, selectedReportsById, workspaceLabSnapshots]);
 
   const [workspaceCorrectionKinds, setWorkspaceCorrectionKinds] = useState<
     CorrectionLaunchKind[]
@@ -1150,6 +1370,10 @@ export default function QaDashboard() {
     reason = "Client correction update",
     eSignPassword?: string,
   ): Promise<Report> {
+    if (isInternalReport(r))
+      throw new Error(
+        "Use the report Update screen for SYS and ID status actions",
+      );
     const isChemistry = r.formType === "CHEMISTRY_MIX" || r.formType === "COA";
 
     const url = isChemistry
@@ -1346,11 +1570,14 @@ export default function QaDashboard() {
     if (dateRange.from) params.set("from", dateRange.from);
     if (dateRange.to) params.set("to", dateRange.to);
 
-    if (debouncedFormFrom.trim()) params.set("formFrom", debouncedFormFrom.trim());
+    if (debouncedFormFrom.trim())
+      params.set("formFrom", debouncedFormFrom.trim());
     if (debouncedFormTo.trim()) params.set("formTo", debouncedFormTo.trim());
 
-    if (debouncedReportFrom.trim()) params.set("reportFrom", debouncedReportFrom.trim());
-    if (debouncedReportTo.trim()) params.set("reportTo", debouncedReportTo.trim());
+    if (debouncedReportFrom.trim())
+      params.set("reportFrom", debouncedReportFrom.trim());
+    if (debouncedReportTo.trim())
+      params.set("reportTo", debouncedReportTo.trim());
 
     return api<{
       rows: Report[];
@@ -1662,6 +1889,13 @@ export default function QaDashboard() {
     sp.set("rangeType", numberRangeType);
     sp.set("dateField", dateField);
     sp.set("sort", sortOrder);
+    if (
+      workspaceOpen &&
+      workspaceLabSnapshots.length === 1 &&
+      workspaceCorrectionKinds.length
+    ) {
+      sp.set("correction", workspaceCorrectionKinds[0]);
+    }
 
     if (sp.toString() !== searchParams.toString()) {
       setSearchParams(sp, { replace: true });
@@ -1686,6 +1920,9 @@ export default function QaDashboard() {
     sortOrder,
     searchParams,
     setSearchParams,
+    workspaceOpen,
+    workspaceLabSnapshots,
+    workspaceCorrectionKinds,
   ]);
 
   useEffect(() => {
@@ -1902,6 +2139,10 @@ export default function QaDashboard() {
   const needsESign = (_s: string) => true;
 
   async function handleChangeStatus(report: Report, nextStatus: string) {
+    if (isInternalReport(report)) {
+      toast.error("Use the report Update screen");
+      return;
+    }
     const token = localStorage.getItem("token");
     if (!token) {
       alert("Missing auth token");
@@ -2020,7 +2261,8 @@ export default function QaDashboard() {
 
   const badgeClasses = (r: Report) => {
     const isChem = r.formType === "CHEMISTRY_MIX" || r.formType === "COA";
-    const isSterility = r.formType === "STERILITY" || r.formType === "APE";
+    const isSterility =
+      r.formType === "STERILITY" || r.formType === "APE" || isInternalReport(r);
     return (
       (isChem
         ? CHEMISTRY_STATUS_COLORS?.[r.status as ChemistryReportStatus]
@@ -2081,6 +2323,10 @@ export default function QaDashboard() {
 
   function niceFormFilter(ft: string) {
     switch (ft) {
+      case "SYS":
+        return "SYS";
+      case "ID":
+        return "ID";
       case "MICRO":
         return "Micro";
       case "MICROWATER":
@@ -2285,6 +2531,10 @@ export default function QaDashboard() {
 
   function niceFormType(ft?: string) {
     switch (ft) {
+      case "SYSTEM_SUITABILITY":
+        return "SYS";
+      case "ID_REPORT":
+        return "ID";
       case "MICRO_MIX":
         return "MICRO";
       case "MICRO_MIX_WATER":
@@ -2344,13 +2594,16 @@ export default function QaDashboard() {
     setRefreshKey((x) => x + 1);
   };
 
-  const voidableSelected = selectedReportObjects.filter(
-    (r) => String(r.status) !== "VOID",
-  );
+  const selectedHasInternal = selectedReportObjects.some(isInternalReport);
+  const voidableSelected = selectedHasInternal
+    ? []
+    : selectedReportObjects.filter((r) => String(r.status) !== "VOID");
 
   const voidableCount = voidableSelected.length;
   const allSelectedAreVoid =
-    selectedReportObjects.length > 0 && voidableCount === 0;
+    !selectedHasInternal &&
+    selectedReportObjects.length > 0 &&
+    voidableCount === 0;
 
   const selectedFamilies = Array.from(
     new Set(selectedReportObjects.map(getReportFamily)),
@@ -2366,6 +2619,10 @@ export default function QaDashboard() {
     reportsToChange: Report[],
     nextStatus: string,
   ) {
+    if (reportsToChange.some(isInternalReport)) {
+      toast.error("Use the report Update screen");
+      return;
+    }
     const token = localStorage.getItem("token");
     if (!token) {
       alert("Missing auth token");
@@ -2566,6 +2823,11 @@ export default function QaDashboard() {
   }
 
   function canUpdateAnyReport(r: Report, userObj?: any) {
+    if (isInternalReport(r))
+      return (
+        ["QA", "ADMIN", "SYSTEMADMIN"].includes(userObj?.role || "") &&
+        r.status !== "VOID"
+      );
     if (r.formType === "STERILITY" || r.formType === "APE") {
       return canUpdateThisSterility(r, userObj);
     }
@@ -2599,6 +2861,8 @@ export default function QaDashboard() {
     setSelectedModalMode("VIEW");
     setSelectedViewPane("REPORT");
 
+    setWorkspaceLabSnapshots(targets.filter(isInternalReport));
+    setWorkspaceCorrectionKinds([]);
     setWorkspaceIds(targets.map((r) => r.id));
     setWorkspaceMode("VIEW");
     setWorkspaceLayout("VERTICAL");
@@ -2645,6 +2909,7 @@ export default function QaDashboard() {
     setSelectedModalMode("UPDATE");
     setSelectedViewPane("REPORT");
 
+    setWorkspaceLabSnapshots(targets.filter(isInternalReport));
     setWorkspaceIds(targets.map((r) => r.id));
     setWorkspaceMode("UPDATE");
     setWorkspaceLayout("VERTICAL");
@@ -2654,6 +2919,19 @@ export default function QaDashboard() {
 
   function handleWorkspaceReportChanged(updated: any) {
     if (!updated?.id) return;
+    if (isInternalReport(updated)) {
+      setWorkspaceLabSnapshots((prev) =>
+        prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)),
+      );
+      if (
+        updated.status === "CORRECTION_REQUESTED" ||
+        updated.status === "CHANGE_REQUESTED"
+      ) {
+        setWorkspaceCorrectionKinds([]);
+      }
+      silentRefreshNextRef.current = true;
+      setRefreshKey((x) => x + 1);
+    }
 
     setReports((prev) =>
       prev.map((r) =>
@@ -3646,6 +3924,31 @@ export default function QaDashboard() {
     const selected = selectedReportObjects;
 
     if (!selected.length) return;
+    if (selected.some(isInternalReport)) {
+      if (selected.length !== 1) {
+        toast.error("Select one SYS or ID report for correction.");
+        return;
+      }
+      const r = selected[0];
+      if (!LAB_REQUEST_STATUSES.has(String(r.status))) {
+        toast.error("Correction is not allowed in this status");
+        return;
+      }
+      // The standalone edit routes may exclude QA. Open the existing QA workspace instead.
+      // The shared SYS/ID viewer reads the correction launch from the query string.
+      const sp = new URLSearchParams(searchParams);
+      sp.set("correction", kinds[0]);
+      setSearchParams(sp, { replace: true });
+      setSelectedReport(null);
+      setWorkspaceLabSnapshots([r]);
+      setWorkspaceCorrectionKinds(kinds);
+      setWorkspaceIds([r.id]);
+      setWorkspaceMode("UPDATE");
+      setWorkspaceLayout("VERTICAL");
+      setWorkspaceActiveId(r.id);
+      setWorkspaceOpen(true);
+      return;
+    }
 
     const hasBlockedStatus = selected.some((r) =>
       isCorrectionFlowStatus(String(r.status)),
@@ -3746,7 +4049,10 @@ export default function QaDashboard() {
     ].includes(String(status));
   }
   const selectedHasCorrectionLockedStatus = selectedReportObjects.some((r) =>
-    isCorrectionFlowStatus(String(r.status)),
+    isInternalReport(r)
+      ? !LAB_REQUEST_STATUSES.has(String(r.status)) ||
+        selectedReportObjects.length !== 1
+      : isCorrectionFlowStatus(String(r.status)),
   );
 
   /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -3868,6 +4174,7 @@ export default function QaDashboard() {
                 disabled={
                   !selectedIds.length ||
                   !selectedSameFamily ||
+                  selectedHasInternal ||
                   printingBulk ||
                   bulkSaving
                 }
@@ -3877,16 +4184,20 @@ export default function QaDashboard() {
                 }}
                 className={classNames(
                   "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
-                  selectedIds.length && selectedSameFamily
+                  selectedIds.length &&
+                    selectedSameFamily &&
+                    !selectedHasInternal
                     ? "bg-emerald-600 text-white hover:bg-emerald-700"
                     : "bg-slate-200 text-slate-500",
                 )}
                 title={
                   !selectedIds.length
                     ? "Select reports first"
-                    : !selectedSameFamily
-                      ? "Select same report type family only"
-                      : "Bulk status change"
+                    : selectedHasInternal
+                      ? "Use Update for SYS and ID status actions"
+                      : !selectedSameFamily
+                        ? "Select same report type family only"
+                        : "Bulk status change"
                 }
               >
                 ⚡ Bulk Status ({selectedIds.length})
@@ -3978,9 +4289,11 @@ export default function QaDashboard() {
                 : "bg-slate-200 text-slate-500", // ✅ not red anymore
             )}
             title={
-              allSelectedAreVoid
-                ? "All selected reports are already VOID"
-                : "Void selected reports"
+              selectedHasInternal
+                ? "Use Update to void SYS or ID reports"
+                : allSelectedAreVoid
+                  ? "All selected reports are already VOID"
+                  : "Void selected reports"
             }
           >
             ⛔ Void ({voidableCount})
@@ -4030,6 +4343,8 @@ export default function QaDashboard() {
               "MICROWATER",
               "STERILITY",
               "APE",
+              "SYS",
+              "ID",
               "CHEMISTRY",
               "COA",
             ] as const
@@ -4057,9 +4372,11 @@ export default function QaDashboard() {
                         ? "Sterility"
                         : ft === "APE"
                           ? "APE"
-                          : ft === "COA"
-                            ? "COA"
-                            : "Chemistry"}
+                          : ft === "SYS" || ft === "ID"
+                            ? ft
+                            : ft === "COA"
+                              ? "COA"
+                              : "Chemistry"}
               </button>
             );
           })}
@@ -4619,6 +4936,17 @@ export default function QaDashboard() {
                             </button>
 
                             {/* ✅ Update buttons with your existing transitions */}
+                            {isInternalReport(r) &&
+                              canUpdateAnyReport(r, user) && (
+                                <button
+                                  type="button"
+                                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed"
+                                  disabled={rowBusy}
+                                  onClick={() => openUpdateTarget(r)}
+                                >
+                                  Update
+                                </button>
+                              )}
                             {isMicro && canUpdateThisMicro(r, user) && (
                               <button
                                 className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
@@ -4731,35 +5059,37 @@ export default function QaDashboard() {
                               )}
 
                             {/* Change status dialog */}
-                            <button
-                              className="rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-purple-700"
-                              onClick={() => {
-                                setChangeStatusReport(r);
+                            {!isInternalReport(r) && (
+                              <button
+                                className="rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-purple-700"
+                                onClick={() => {
+                                  setChangeStatusReport(r);
 
-                                const options =
-                                  r.formType === "CHEMISTRY_MIX" ||
-                                  r.formType === "COA"
-                                    ? QA_CHEM_STATUSES
-                                    : r.formType === "STERILITY" ||
-                                        r.formType === "APE"
-                                      ? QA_STERILITY_STATUSES
-                                      : QA_MICRO_STATUSES;
+                                  const options =
+                                    r.formType === "CHEMISTRY_MIX" ||
+                                    r.formType === "COA"
+                                      ? QA_CHEM_STATUSES
+                                      : r.formType === "STERILITY" ||
+                                          r.formType === "APE"
+                                        ? QA_STERILITY_STATUSES
+                                        : QA_MICRO_STATUSES;
 
-                                const current = String(r.status);
-                                setNewStatus(
-                                  options.map(String).includes(current)
-                                    ? current
-                                    : String(options[0] ?? "DRAFT"),
-                                );
+                                  const current = String(r.status);
+                                  setNewStatus(
+                                    options.map(String).includes(current)
+                                      ? current
+                                      : String(options[0] ?? "DRAFT"),
+                                  );
 
-                                setReason("");
-                                setESignPassword("");
-                                setESignError("");
-                                setShowESignPassword(false);
-                              }}
-                            >
-                              Change Status
-                            </button>
+                                  setReason("");
+                                  setESignPassword("");
+                                  setESignError("");
+                                  setShowESignPassword(false);
+                                }}
+                              >
+                                Change Status
+                              </button>
+                            )}
 
                             {isCorrectionImportant && (
                               <button
@@ -5016,13 +5346,7 @@ export default function QaDashboard() {
                   selectedReport.formType === "APE" &&
                   selectedModalMode === "UPDATE"
                 ) &&
-                  (selectedReport.formType === "CHEMISTRY_MIX" ||
-                  selectedReport.formType === "COA"
-                    ? canUpdateThisChem(selectedReport, user)
-                    : selectedReport.formType === "STERILITY" ||
-                        selectedReport.formType === "APE"
-                      ? canUpdateThisSterility(selectedReport, user)
-                      : canUpdateThisMicro(selectedReport, user)) && (
+                  canUpdateAnyReport(selectedReport, user) && (
                     <button
                       className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
                       onClick={async () => {
@@ -5067,7 +5391,25 @@ export default function QaDashboard() {
             </div>
 
             <div className="modal-body flex-1 min-h-0 overflow-y-auto px-6 py-4 max-h-[calc(90vh-72px)]">
-              {selectedReport?.formType === "MICRO_MIX" ? (
+              {isId(selectedReport) ? (
+                <IdentificationWorkspaceReport
+                  key={selectedReport.id}
+                  id={selectedReport.id}
+                  version={selectedReport.version}
+                  pane={selectedViewPane}
+                  mode="VIEW"
+                  onChanged={handleWorkspaceReportChanged}
+                />
+              ) : isSys(selectedReport) ? (
+                <SystemSuitabilityWorkspaceReport
+                  key={selectedReport.id}
+                  id={selectedReport.id}
+                  version={selectedReport.version}
+                  pane={selectedViewPane}
+                  mode="VIEW"
+                  onChanged={handleWorkspaceReportChanged}
+                />
+              ) : selectedReport?.formType === "MICRO_MIX" ? (
                 <MicroMixReportFormView
                   report={selectedReport as any}
                   onClose={() => setSelectedReport(null)}
@@ -5931,6 +6273,7 @@ export default function QaDashboard() {
         onClose={() => {
           setWorkspaceOpen(false);
           setWorkspaceIds([]);
+          setWorkspaceLabSnapshots([]);
           setWorkspaceActiveId(null);
           setWorkspaceCorrectionKinds([]);
         }}

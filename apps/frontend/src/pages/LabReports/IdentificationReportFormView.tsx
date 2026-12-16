@@ -1,3 +1,6 @@
+import { labSignatureButtons } from "./SystemSuitability60ReportForm";
+import { identificationComplete } from "./IdentificationReportForm";
+import { LabReportReleaseControls } from "./SystemSuitability60ReportFormView";
 import { useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link, useBlocker, useNavigate, useParams } from "react-router-dom";
@@ -496,6 +499,20 @@ export function IdentificationReportDetailsPage({
     EDIT_ROLES.includes(user?.role || "") &&
     !r.lockedAt &&
     r.status === "UNDER_TESTING_REVIEW";
+  const correctionLaunch = new URLSearchParams(window.location.search).get(
+    "correction",
+  );
+  const canUpdate =
+    (!!correctionLaunch &&
+      ["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA"].includes(
+        user?.role || "",
+      )) ||
+    editable ||
+    (!r.lockedAt &&
+      ((["UNDER_QA_REVIEW", "UNDER_QA_FINAL_REVIEW"].includes(r.status) &&
+        ["QA", "ADMIN", "SYSTEMADMIN"].includes(user?.role || "")) ||
+        (r.status === "UNDER_ADMIN_REVIEW" &&
+          ["ADMIN", "SYSTEMADMIN"].includes(user?.role || ""))));
   return (
     <Frame>
       <div className="no-print id-no-print mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -506,21 +523,36 @@ export function IdentificationReportDetailsPage({
           <span className="self-center text-xs text-slate-600">
             {r.reportNumber} · {r.status.replace(/_/g, " ")}
           </span>
-          {editable && (
+          {canUpdate && (
             <Link className={btn} to={`${ROUTE}/${id}${edit ? "" : "/edit"}`}>
               {edit ? "View / Print" : "Update"}
             </Link>
           )}
         </div>
       </div>
-      {edit && editable ? (
+      {edit && canUpdate ? (
         <IdentificationStandaloneEditor
           key={r.id}
           report={r}
           onSaved={(report) => setState({ id, report })}
         />
       ) : (
-        <IdentificationReportFormView key={r.id} report={r} />
+        <>
+          <LabReportReleaseControls
+            kind="ID"
+            id={r.id}
+            version={r.version}
+            onChanged={() => {
+              void getIdentification(r.id)
+                .then((report) => setState({ id, report }))
+                .catch((e) =>
+                  setState({ id, error: e?.message || "Reload report" }),
+                );
+            }}
+          >
+            <IdentificationReportFormView key={r.id} report={r} />
+          </LabReportReleaseControls>
+        </>
       )}
     </Frame>
   );
@@ -693,7 +725,8 @@ function IdentificationAttachments({
       </div>
       <p className="mb-3 text-xs text-slate-500">
         Attachments are linked to the saved report version. Uploading does not
-        approve or release the report.
+        approve or release the report. Upload the signed copy before submitting
+        to QA.
       </p>
       {error && <ErrorText>{error}</ErrorText>}
       {loading ? (
@@ -851,6 +884,8 @@ export function IdentificationWorkspaceReport({
   onBusyChange?: (b: boolean) => void;
 }) {
   const { user } = useAuth();
+  const [editingDirty, setEditingDirty] = useState(false),
+    [editingBusy, setEditingBusy] = useState(false);
   const [report, setReport] = useState<IdentificationReport | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -874,7 +909,18 @@ export function IdentificationWorkspaceReport({
     mode === "UPDATE" &&
     EDIT_ROLES.includes(user?.role || "") &&
     !report.lockedAt &&
+    !report.testedBy &&
+    !report.reviewedBy &&
     report.status === "UNDER_TESTING_REVIEW";
+  const changed = (r: IdentificationReport) => {
+    setReport(r);
+    onChanged?.({
+      ...r,
+      formType: "ID_REPORT",
+      formNumber: r.sourceFormNumber,
+      typeOfTest: "Identification",
+    });
+  };
   if (pane === "FORM")
     return <SourceForm id={report.sourceReportId} onReady={noop} />;
   if (pane === "ATTACHMENTS")
@@ -885,30 +931,65 @@ export function IdentificationWorkspaceReport({
         onBusyChange={onBusyChange}
       />
     );
-  if (editable)
-    return (
-      <IdentificationReportForm
-        key={`${id}:${report.version}`}
-        report={report}
-        embedded
-        onDirtyChange={onDirtyChange}
-        onBusyChange={onBusyChange}
-        onSaved={(r) => {
-          setReport(r);
-          onChanged?.({
-            ...r,
-            formType: "ID_REPORT",
-            formNumber: r.sourceFormNumber,
-            typeOfTest: "Identification",
-          });
-        }}
-      />
-    );
   return (
-    <IdentificationReportSheet
-      report={report}
-      fields={identificationFields(report)}
-    />
+    <LabReportReleaseControls
+      kind="ID"
+      id={report.id}
+      version={report.version}
+      onChanged={() => {
+        void getIdentification(report.id)
+          .then(changed)
+          .catch((e) => setError(e?.message || "Reload report"));
+      }}
+      enableApproval={mode === "UPDATE"}
+      initialCorrectionKind={
+        mode === "UPDATE"
+          ? new URLSearchParams(window.location.search).get("correction") ===
+            "RAISE_CORRECTION"
+            ? "RAISE_CORRECTION"
+            : new URLSearchParams(window.location.search).get("correction") ===
+                "REQUEST_CHANGE"
+              ? "REQUEST_CHANGE"
+              : undefined
+          : undefined
+      }
+      onBusyChange={onBusyChange}
+      blocked={editingDirty || editingBusy}
+    >
+      {editable ? (
+        <IdentificationReportForm
+          key={`${id}:${report.version}`}
+          report={report}
+          embedded
+          onDirtyChange={(b) => {
+            setEditingDirty(b);
+            onDirtyChange?.(b);
+          }}
+          onBusyChange={(b) => {
+            setEditingBusy(b);
+            onBusyChange?.(b);
+          }}
+          onSaved={changed}
+        />
+      ) : (
+        <IdentificationReportSheet
+          report={report}
+          fields={identificationFields(report)}
+          signatureButtons={
+            mode === "UPDATE"
+              ? labSignatureButtons(
+                  "ID",
+                  report,
+                  identificationComplete(report),
+                  changed,
+                  false,
+                  onBusyChange,
+                )
+              : undefined
+          }
+        />
+      )}
+    </LabReportReleaseControls>
   );
 }
 

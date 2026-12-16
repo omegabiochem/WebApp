@@ -17,7 +17,12 @@ import { ReportsService } from './reports.service';
 import { JwtAuthGuard } from '../common/jwt-auth.guard';
 import { ReportStatus, FormType, ReportType } from '@prisma/client';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { memoryStorage } from 'multer';
 import type { Response } from 'express';
+import {
+  MAX_ATTACHMENT_SIZE_BYTES,
+  validateAttachmentType,
+} from '../attachments/attachment-upload.policy';
 import {
   setRequestContext,
   withRequestContext,
@@ -142,6 +147,163 @@ export class ReportsController {
     @Body() body: unknown,
   ) {
     return this.svc.suitabilitySign(req.user, id, body, req.ip);
+  }
+
+  // ID routes must appear before the generic :id / :formType handlers.
+  @Get('identification/sources')
+  identificationSources(
+    @Req() req: any,
+    @Query('q') q?: string,
+    @Query('page') page?: string,
+  ) {
+    return this.svc.identificationSources(req.user, q, page);
+  }
+  @Get('identification')
+  identificationList(
+    @Req() req: any,
+    @Query('q') q?: string,
+    @Query('page') page?: string,
+  ) {
+    return this.svc.identificationList(req.user, q, page);
+  }
+  @Get('identification/:id/attachments/:attId/file')
+  async identificationAttachmentFile(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Param('attId') attId: string,
+    @Res() res: Response,
+  ) {
+    const f = await this.svc.identificationAttachmentFile(req.user, id, attId);
+    res.attachment(f.filename);
+    res.type(f.mime);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    f.stream.on('error', (e: Error) => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy(e);
+    });
+    res.on('close', () => {
+      (
+        f.stream as NodeJS.ReadableStream & { destroy?: () => void }
+      ).destroy?.();
+    });
+    f.stream.pipe(res);
+  }
+  @Get('identification/:id/attachments')
+  identificationAttachments(@Req() req: any, @Param('id') id: string) {
+    return this.svc.identificationAttachments(req.user, id);
+  }
+  @Get('identification/:id')
+  identificationGet(@Req() req: any, @Param('id') id: string) {
+    return this.svc.identificationGet(req.user, id);
+  }
+  @Post('identification')
+  identificationCreate(@Req() req: any, @Body() body: unknown) {
+    return this.svc.identificationCreate(req.user, body, req.ip);
+  }
+  @Patch('identification/:id')
+  identificationUpdate(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.svc.identificationUpdate(req.user, id, body, req.ip);
+  }
+  @Post('identification/:id/sign')
+  identificationSign(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() body: unknown,
+  ) {
+    return this.svc.identificationSign(req.user, id, body, req.ip);
+  }
+
+  @Post('identification/:id/attachments')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: memoryStorage(),
+      limits: { fileSize: MAX_ATTACHMENT_SIZE_BYTES, files: 1 },
+      fileFilter: (_req, file, cb) => {
+        try {
+          validateAttachmentType(file);
+          cb(null, true);
+        } catch (e) {
+          cb(e as Error, false);
+        }
+      },
+    }),
+  )
+  identificationUpload(
+    @Req() req: any,
+    @Param('id') id: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Body('expectedVersion') version: string,
+  ) {
+    if (!file) throw new BadRequestException('File required');
+    return this.svc.identificationUpload(req.user, id, file, version, req.ip);
+  }
+
+  // Released client reports: static paths before generic report routes.
+  @Get('lab-report-release/:kind/:id/state')
+  clientLabReleaseState(
+    @Req() req: any,
+    @Param('kind') kind: string,
+    @Param('id') id: string,
+  ) {
+    return this.svc.clientLabReleaseState(req.user, kind, id);
+  }
+  @Post('lab-report-release/:kind/:id/release')
+  clientLabReleasePublish(
+    @Req() req: any,
+    @Param('kind') kind: string,
+    @Param('id') id: string,
+    @Body() body: any,
+  ) {
+    return this.svc.clientLabReleasePublish(req.user, kind, id, body, req.ip);
+  }
+  @Post('lab-report-release/:kind/:id/revoke')
+  clientLabReleaseRevoke(
+    @Req() req: any,
+    @Param('kind') kind: string,
+    @Param('id') id: string,
+    @Body() body: any,
+  ) {
+    return this.svc.clientLabReleaseRevoke(req.user, kind, id, body, req.ip);
+  }
+  @Get('lab-report-release/:kind/:id/attachments/:attId/file')
+  async clientLabReleaseFile(
+    @Req() req: any,
+    @Param('kind') kind: string,
+    @Param('id') id: string,
+    @Param('attId') attId: string,
+    @Res() res: Response,
+  ) {
+    const f = await withRequestContext(
+      { userId: req.user?.userId, role: req.user?.role, ip: req.ip },
+      () => this.svc.clientLabReleaseFile(req.user, kind, id, attId),
+    );
+    res.attachment(f.filename);
+    res.type(f.mime);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    f.stream.on('error', (e: Error) => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy(e);
+    });
+    res.on('close', () => {
+      (f.stream as any).destroy?.();
+    });
+    f.stream.pipe(res);
+  }
+  @Get('lab-report-release/:kind/:id')
+  clientLabReleaseRead(
+    @Req() req: any,
+    @Param('kind') kind: string,
+    @Param('id') id: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return this.svc.clientLabReleaseRead(req.user, kind, id);
   }
 
   @Post(':formType')

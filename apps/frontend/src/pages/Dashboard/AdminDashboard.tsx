@@ -54,6 +54,25 @@ import ApeReport from "../LabReports/ApeReport";
 import ApeValidationReportView from "../LabReports/ApeValidationReportView";
 import ApeReportView from "../LabReports/ApeReportView";
 import { socket } from "../../lib/socket";
+import {
+  getSuitability,
+  loadSuitabilitySourceForm,
+  type SuitabilityReport,
+  type SuitabilitySourceForm,
+} from "../LabReports/SystemSuitability60ReportForm";
+import {
+  SystemSuitabilityDashboardSheet,
+  SystemSuitabilityWorkspaceReport,
+} from "../LabReports/SystemSuitability60ReportFormView";
+
+import {
+  getIdentification,
+  type IdentificationReport,
+} from "../LabReports/IdentificationReportForm";
+import {
+  IdentificationDashboardSheet,
+  IdentificationWorkspaceReport,
+} from "../LabReports/IdentificationReportFormView";
 
 // ---------------------------------
 // Types
@@ -283,6 +302,32 @@ const ADMIN_STERILITY_STATUSES: ("ALL" | SterilityReportStatus)[] = [
   "CHANGE_REQUESTED",
 ];
 
+const ADMIN_SYS_ID_STATUSES: DashboardStatus[] = [
+  "ALL",
+  "UNDER_TESTING_REVIEW",
+  "UNDER_CLIENT_REVIEW",
+  "UNDER_QA_REVIEW",
+  "UNDER_ADMIN_REVIEW",
+  "APPROVED",
+  "VOID",
+  "LOCKED",
+  "CORRECTION_REQUESTED",
+  "CHANGE_REQUESTED",
+];
+const isSys = (r: Pick<Report, "formType">) =>
+  r.formType === "SYSTEM_SUITABILITY";
+const isId = (r: Pick<Report, "formType">) => r.formType === "ID_REPORT";
+const isInternalReport = (r: Pick<Report, "formType">) => isSys(r) || isId(r);
+const LAB_REQUEST_STATUSES = new Set([
+  "UNDER_TESTING_REVIEW",
+  "UNDER_QA_REVIEW",
+  "UNDER_QA_FINAL_REVIEW",
+  "UNDER_ADMIN_REVIEW",
+  "UNDER_CLIENT_REVIEW",
+  "APPROVED",
+  "FINAL_APPROVED",
+]);
+
 // ---------------------------------
 // Utilities
 // ---------------------------------
@@ -343,21 +388,92 @@ function BulkPrintArea({
   onAfterPrint: () => void;
   printPane?: "FORM" | "REPORT";
 }) {
-  if (!reports.length) return null;
-
+  const [sysPrint, setSysPrint] = useState<Record<
+    string,
+    { report: SuitabilityReport; sourceForm?: SuitabilitySourceForm }
+  > | null>(null);
+  const [idPrint, setIdPrint] = useState<Record<
+    string,
+    { report: IdentificationReport; sourceForm?: SuitabilitySourceForm }
+  > | null>(null);
+  const resolvePrintPane = (r: Report): "FORM" | "REPORT" =>
+    printPane ??
+    (["DRAFT", "UNDER_DRAFT_REVIEW", "SUBMITTED_BY_CLIENT"].includes(
+      String(r.status),
+    )
+      ? "FORM"
+      : "REPORT");
+  const jobKey = reports
+    .map((r) => `${r.id}:${r.version}:${resolvePrintPane(r)}`)
+    .join("|");
+  const afterRef = React.useRef(onAfterPrint);
+  afterRef.current = onAfterPrint;
   const isSingle = reports.length === 1;
-
   React.useEffect(() => {
+    let active = true;
+    setSysPrint(null);
+    setIdPrint(null);
+    if (!reports.length) {
+      afterRef.current();
+      return;
+    }
+    const sourceRequests = new Map<string, Promise<SuitabilitySourceForm>>();
+    Promise.all(
+      reports.filter(isId).map(async (r) => {
+        const report = await getIdentification(r.id);
+        const sourceForm =
+          resolvePrintPane(r) === "FORM"
+            ? await loadSuitabilitySourceForm(report.sourceReportId)
+            : undefined;
+        return [r.id, { report, sourceForm }] as const;
+      }),
+    )
+      .then((rows) => {
+        if (active) setIdPrint(Object.fromEntries(rows));
+      })
+      .catch((e) => {
+        if (active) {
+          toast.error(e?.message || "Unable to load ID report for printing");
+          afterRef.current();
+        }
+      });
+    Promise.all(
+      reports.filter(isSys).map(async (r) => {
+        const report = await getSuitability(r.id);
+        let sourceForm: SuitabilitySourceForm | undefined;
+        if (resolvePrintPane(r) === "FORM") {
+          const id = report.parentReportId;
+          if (!sourceRequests.has(id))
+            sourceRequests.set(id, loadSuitabilitySourceForm(id));
+          sourceForm = await sourceRequests.get(id)!;
+        }
+        return [report.id, { report, sourceForm }] as const;
+      }),
+    )
+      .then((rows) => {
+        if (active) setSysPrint(Object.fromEntries(rows));
+      })
+      .catch((e) => {
+        if (active) {
+          toast.error(e?.message || "Unable to load SYS reports for printing");
+          afterRef.current();
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [jobKey]);
+  React.useEffect(() => {
+    if (!sysPrint || !idPrint) return;
     const tid = window.setTimeout(() => window.print(), 200);
-
-    const handleAfterPrint = () => onAfterPrint();
+    const handleAfterPrint = () => afterRef.current();
     window.addEventListener("afterprint", handleAfterPrint);
-
     return () => {
       clearTimeout(tid);
       window.removeEventListener("afterprint", handleAfterPrint);
     };
-  }, [reports, onAfterPrint]);
+  }, [sysPrint, idPrint]);
+  if (!reports.length || !sysPrint || !idPrint) return null;
 
   return (
     <div id="bulk-print-root" className="hidden print:block">
@@ -369,6 +485,38 @@ function BulkPrintArea({
           )
             ? "FORM"
             : "REPORT");
+
+        if (isId(r)) {
+          const entry = idPrint[r.id];
+          return entry ? (
+            <div
+              key={r.id}
+              className={`report-page ${paneToPrint === "REPORT" ? "id-bulk-page" : ""}`}
+            >
+              <IdentificationDashboardSheet
+                report={entry.report}
+                sourceForm={entry.sourceForm}
+                pane={paneToPrint}
+              />
+            </div>
+          ) : null;
+        }
+        if (isSys(r)) {
+          const entry = sysPrint[r.id];
+          return entry ? (
+            <div
+              key={r.id}
+              className={`report-page ${paneToPrint === "REPORT" ? "sys-bulk-page" : ""}`}
+            >
+              <SystemSuitabilityDashboardSheet
+                report={entry.report}
+                sourceForm={entry.sourceForm}
+                bulkPrint
+                pane={paneToPrint}
+              />
+            </div>
+          ) : null;
+        }
 
         if (r.formType === "MICRO_MIX") {
           return (
@@ -516,10 +664,14 @@ type ReportFamily =
   | "MICRO_WATER"
   | "STERILITY"
   | "APE"
+  | "SYS"
+  | "ID"
   | "CHEMISTRY"
   | "COA";
 
 function getReportFamily(r: Report): ReportFamily {
+  if (isSys(r)) return "SYS";
+  if (isId(r)) return "ID";
   switch (r.formType) {
     case "MICRO_MIX":
       return "MICRO";
@@ -539,6 +691,7 @@ function getReportFamily(r: Report): ReportFamily {
 }
 
 function getStatusesForReportFamily(family: ReportFamily): string[] {
+  if (family === "SYS" || family === "ID") return []; // dedicated signed workflow only
   if (family === "CHEMISTRY" || family === "COA") {
     return ADMIN_CHEM_STATUSES.filter((s) => s !== "ALL").map(String);
   }
@@ -575,6 +728,8 @@ const DEFAULT_ADMIN_FILTERS = {
     | "MICROWATER"
     | "STERILITY"
     | "APE"
+    | "SYS"
+    | "ID"
     | "CHEMISTRY"
     | "COA",
   statusFilter: "ALL" as DashboardStatus,
@@ -746,7 +901,15 @@ export default function AdminDashboard() {
   }
 
   const [formFilter, setFormFilter] = useState<
-    "ALL" | "MICRO" | "MICROWATER" | "STERILITY" | "APE" | "CHEMISTRY" | "COA"
+    | "ALL"
+    | "MICRO"
+    | "MICROWATER"
+    | "STERILITY"
+    | "APE"
+    | "SYS"
+    | "ID"
+    | "CHEMISTRY"
+    | "COA"
   >(initialFilters.formFilter);
 
   const [searchClient, setSearchClient] = useState(initialFilters.searchClient);
@@ -856,11 +1019,13 @@ export default function AdminDashboard() {
   );
 
   const statusOptions =
-    formFilter === "CHEMISTRY" || formFilter === "COA"
-      ? ADMIN_CHEM_STATUSES
-      : formFilter === "STERILITY" || formFilter === "APE"
-        ? ADMIN_STERILITY_STATUSES
-        : ADMIN_MICRO_STATUSES;
+    formFilter === "SYS" || formFilter === "ID"
+      ? ADMIN_SYS_ID_STATUSES
+      : formFilter === "CHEMISTRY" || formFilter === "COA"
+        ? ADMIN_CHEM_STATUSES
+        : formFilter === "STERILITY" || formFilter === "APE"
+          ? ADMIN_STERILITY_STATUSES
+          : ADMIN_MICRO_STATUSES;
 
   // ✅ UX guards
   const [refreshing, setRefreshing] = useState(false);
@@ -968,11 +1133,19 @@ export default function AdminDashboard() {
     null,
   );
 
+  const [workspaceLabSnapshots, setWorkspaceLabSnapshots] = useState<Report[]>(
+    [],
+  );
   const workspaceReports = useMemo(() => {
     const map = new Map<string, Report>();
 
+    workspaceLabSnapshots.forEach((r) => map.set(r.id, r));
     Object.values(selectedReportsById).forEach((r) => map.set(r.id, r));
     reports.forEach((r) => map.set(r.id, r));
+    workspaceLabSnapshots.forEach((r) => {
+      const current = map.get(r.id);
+      if (!current || r.version > current.version) map.set(r.id, r);
+    });
 
     return workspaceIds
       .map((id) => map.get(id))
@@ -983,7 +1156,7 @@ export default function AdminDashboard() {
         reportNumber:
           r!.reportNumber != null ? String(r!.reportNumber) : undefined,
       }));
-  }, [workspaceIds, reports, selectedReportsById]);
+  }, [workspaceIds, reports, selectedReportsById, workspaceLabSnapshots]);
 
   const [workspaceCorrectionKinds, setWorkspaceCorrectionKinds] = useState<
     CorrectionLaunchKind[]
@@ -1044,6 +1217,10 @@ export default function AdminDashboard() {
     reason = "Client correction update",
     eSignPassword?: string,
   ): Promise<Report> {
+    if (isInternalReport(r))
+      throw new Error(
+        "Use the report Update screen for SYS and ID status actions",
+      );
     const isChemistry = r.formType === "CHEMISTRY_MIX" || r.formType === "COA";
 
     const url = isChemistry
@@ -1505,11 +1682,13 @@ export default function AdminDashboard() {
   // ✅ Reset invalid status when switching formFilter
   useEffect(() => {
     const opts =
-      formFilter === "CHEMISTRY" || formFilter === "COA"
-        ? ADMIN_CHEM_STATUSES.map(String)
-        : formFilter === "STERILITY" || formFilter === "APE"
-          ? ADMIN_STERILITY_STATUSES.map(String)
-          : ADMIN_MICRO_STATUSES.map(String);
+      formFilter === "SYS" || formFilter === "ID"
+        ? ADMIN_SYS_ID_STATUSES.map(String)
+        : formFilter === "CHEMISTRY" || formFilter === "COA"
+          ? ADMIN_CHEM_STATUSES.map(String)
+          : formFilter === "STERILITY" || formFilter === "APE"
+            ? ADMIN_STERILITY_STATUSES.map(String)
+            : ADMIN_MICRO_STATUSES.map(String);
 
     if (statusFilter !== "ALL" && !opts.includes(String(statusFilter))) {
       setStatusFilter("ALL");
@@ -1980,6 +2159,10 @@ export default function AdminDashboard() {
   const needsESign = (_s: string) => true;
 
   async function handleChangeStatus(report: Report, nextStatus: string) {
+    if (isInternalReport(report)) {
+      toast.error("Use the report Update screen");
+      return;
+    }
     const token = localStorage.getItem("token");
     if (!token) {
       alert("Missing auth token");
@@ -2100,7 +2283,8 @@ export default function AdminDashboard() {
 
   const badgeClasses = (r: Report) => {
     const isChem = r.formType === "CHEMISTRY_MIX" || r.formType === "COA";
-    const isSterility = r.formType === "STERILITY" || r.formType === "APE";
+    const isSterility =
+      r.formType === "STERILITY" || r.formType === "APE" || isInternalReport(r);
 
     const cls = isChem
       ? CHEMISTRY_STATUS_COLORS[r.status as ChemistryReportStatus]
@@ -2245,6 +2429,10 @@ export default function AdminDashboard() {
 
   function niceFormFilter(ft: string) {
     switch (ft) {
+      case "SYS":
+        return "SYS";
+      case "ID":
+        return "ID";
       case "MICRO":
         return "Micro";
       case "MICROWATER":
@@ -2367,6 +2555,10 @@ export default function AdminDashboard() {
 
   function niceFormType(ft?: string) {
     switch (ft) {
+      case "SYSTEM_SUITABILITY":
+        return "SYS";
+      case "ID_REPORT":
+        return "ID";
       case "MICRO_MIX":
         return "MICRO";
       case "MICRO_MIX_WATER":
@@ -2424,13 +2616,16 @@ export default function AdminDashboard() {
     setRefreshKey((x) => x + 1);
   };
 
-  const voidableSelected = selectedReportObjects.filter(
-    (r) => String(r.status) !== "VOID",
-  );
+  const selectedHasInternal = selectedReportObjects.some(isInternalReport);
+  const voidableSelected = selectedHasInternal
+    ? []
+    : selectedReportObjects.filter((r) => String(r.status) !== "VOID");
 
   const voidableCount = voidableSelected.length;
   const allSelectedAreVoid =
-    selectedReportObjects.length > 0 && voidableCount === 0;
+    !selectedHasInternal &&
+    selectedReportObjects.length > 0 &&
+    voidableCount === 0;
 
   const selectedFamilies = Array.from(
     new Set(selectedReportObjects.map(getReportFamily)),
@@ -2447,6 +2642,10 @@ export default function AdminDashboard() {
     reportsToChange: Report[],
     nextStatus: string,
   ) {
+    if (reportsToChange.some(isInternalReport)) {
+      toast.error("Use the report Update screen");
+      return;
+    }
     const token = localStorage.getItem("token");
     if (!token) {
       alert("Missing auth token");
@@ -2596,6 +2795,11 @@ export default function AdminDashboard() {
   }
 
   function canUpdateAnyReport(r: Report, userObj?: any) {
+    if (isInternalReport(r))
+      return (
+        ["ADMIN", "SYSTEMADMIN"].includes(userObj?.role || "") &&
+        r.status !== "VOID"
+      );
     if (r.formType === "STERILITY" || r.formType === "APE") {
       return canUpdateThisSterility(r, userObj);
     }
@@ -2629,6 +2833,8 @@ export default function AdminDashboard() {
     setSelectedModalMode("VIEW");
     setSelectedViewPane("REPORT");
 
+    setWorkspaceLabSnapshots(targets.filter(isInternalReport));
+    setWorkspaceCorrectionKinds([]);
     setWorkspaceIds(targets.map((r) => r.id));
     setWorkspaceMode("VIEW");
     setWorkspaceLayout("VERTICAL");
@@ -2714,6 +2920,8 @@ export default function AdminDashboard() {
     setSelectedModalMode("UPDATE");
     setSelectedViewPane("REPORT");
 
+    setWorkspaceLabSnapshots(targets.filter(isInternalReport));
+    setWorkspaceCorrectionKinds([]);
     setWorkspaceIds(targets.map((r) => r.id));
     setWorkspaceMode("UPDATE");
     setWorkspaceLayout("VERTICAL");
@@ -2723,6 +2931,21 @@ export default function AdminDashboard() {
 
   function handleWorkspaceReportChanged(updated: any) {
     if (!updated?.id) return;
+    if (isInternalReport(updated)) {
+      setWorkspaceLabSnapshots((prev) =>
+        prev.map((r) => (r.id === updated.id ? { ...r, ...updated } : r)),
+      );
+      setSelectedReportsById((prev) =>
+        prev[updated.id]
+          ? { ...prev, [updated.id]: { ...prev[updated.id], ...updated } }
+          : prev,
+      );
+      setSelectedReport((prev) =>
+        prev?.id === updated.id ? { ...prev, ...updated } : prev,
+      );
+      silentRefreshNextRef.current = true;
+      setRefreshKey((x) => x + 1);
+    }
 
     setReports((prev) =>
       prev.map((r) =>
@@ -3864,6 +4087,22 @@ export default function AdminDashboard() {
     const selected = selectedReportObjects;
 
     if (!selected.length) return;
+    if (selected.some(isInternalReport)) {
+      if (selected.length !== 1) {
+        toast.error("Select one SYS or ID report for correction.");
+        return;
+      }
+      const r = selected[0];
+      if (!LAB_REQUEST_STATUSES.has(String(r.status))) {
+        toast.error("Correction is not allowed in this status");
+        return;
+      }
+      const target = isId(r) ? "id-report" : "system-suitability";
+      navigate(
+        `/reports/${target}/${encodeURIComponent(r.id)}/edit?returnTo=${encodeURIComponent(location.pathname + location.search)}&correction=${encodeURIComponent(kinds[0])}`,
+      );
+      return;
+    }
 
     const hasBlockedStatus = selected.some((r) =>
       isCorrectionFlowStatus(String(r.status)),
@@ -3965,7 +4204,10 @@ export default function AdminDashboard() {
   }
 
   const selectedHasCorrectionLockedStatus = selectedReportObjects.some((r) =>
-    isCorrectionFlowStatus(String(r.status)),
+    isInternalReport(r)
+      ? !LAB_REQUEST_STATUSES.has(String(r.status)) ||
+        selectedReportObjects.length !== 1
+      : isCorrectionFlowStatus(String(r.status)),
   );
 
   /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -4084,7 +4326,10 @@ export default function AdminDashboard() {
             <button
               type="button"
               disabled={
-                !selectedIds.length || !selectedSameFamily || bulkSaving
+                !selectedIds.length ||
+                !selectedSameFamily ||
+                selectedHasInternal ||
+                bulkSaving
               }
               onClick={(e) => {
                 e.stopPropagation();
@@ -4092,16 +4337,18 @@ export default function AdminDashboard() {
               }}
               className={classNames(
                 "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
-                selectedIds.length && selectedSameFamily
+                selectedIds.length && selectedSameFamily && !selectedHasInternal
                   ? "bg-emerald-600 text-white hover:bg-emerald-700"
                   : "bg-slate-200 text-slate-500",
               )}
               title={
                 !selectedIds.length
                   ? "Select reports first"
-                  : !selectedSameFamily
-                    ? "Select same report type family only"
-                    : "Bulk status change"
+                  : selectedHasInternal
+                    ? "Use Update for SYS and ID status actions"
+                    : !selectedSameFamily
+                      ? "Select same report type family only"
+                      : "Bulk status change"
               }
             >
               ⚡ Bulk Status ({selectedIds.length})
@@ -4192,9 +4439,11 @@ export default function AdminDashboard() {
                 : "bg-slate-200 text-slate-500", // ✅ not red anymore
             )}
             title={
-              allSelectedAreVoid
-                ? "All selected reports are already VOID"
-                : "Void selected reports"
+              selectedHasInternal
+                ? "Use Update to void SYS or ID reports"
+                : allSelectedAreVoid
+                  ? "All selected reports are already VOID"
+                  : "Void selected reports"
             }
           >
             ⛔ Void ({voidableCount})
@@ -4250,6 +4499,8 @@ export default function AdminDashboard() {
               "MICROWATER",
               "STERILITY",
               "APE",
+              "SYS",
+              "ID",
               "CHEMISTRY",
               "COA",
             ] as const
@@ -4277,9 +4528,11 @@ export default function AdminDashboard() {
                         ? "Sterility"
                         : ft === "APE"
                           ? "APE"
-                          : ft === "COA"
-                            ? "COA"
-                            : "Chemistry"}
+                          : ft === "SYS" || ft === "ID"
+                            ? ft
+                            : ft === "COA"
+                              ? "COA"
+                              : "Chemistry"}
               </button>
             );
           })}
@@ -4813,6 +5066,17 @@ export default function AdminDashboard() {
                               View
                             </button>
 
+                            {isInternalReport(r) &&
+                              canUpdateAnyReport(r, user) && (
+                                <button
+                                  type="button"
+                                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed"
+                                  disabled={rowBusy}
+                                  onClick={() => openUpdateTarget(r)}
+                                >
+                                  Update
+                                </button>
+                              )}
                             {isMicro && canUpdateThisMicro(r, user) && (
                               <button
                                 className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
@@ -4928,32 +5192,34 @@ export default function AdminDashboard() {
                               </button>
                             )}
 
-                            <button
-                              className="rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-purple-700"
-                              onClick={() => {
-                                setChangeStatusReport(r);
-                                const options =
-                                  r.formType === "CHEMISTRY_MIX" ||
-                                  r.formType === "COA"
-                                    ? ADMIN_CHEM_STATUSES
-                                    : r.formType === "STERILITY" ||
-                                        r.formType === "APE"
-                                      ? ADMIN_STERILITY_STATUSES
-                                      : ADMIN_MICRO_STATUSES;
+                            {!isInternalReport(r) && (
+                              <button
+                                className="rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-purple-700"
+                                onClick={() => {
+                                  setChangeStatusReport(r);
+                                  const options =
+                                    r.formType === "CHEMISTRY_MIX" ||
+                                    r.formType === "COA"
+                                      ? ADMIN_CHEM_STATUSES
+                                      : r.formType === "STERILITY" ||
+                                          r.formType === "APE"
+                                        ? ADMIN_STERILITY_STATUSES
+                                        : ADMIN_MICRO_STATUSES;
 
-                                const current = String(r.status);
-                                setNewStatus(
-                                  options.map(String).includes(current)
-                                    ? current
-                                    : String(options[0] ?? "DRAFT"),
-                                );
-                                setReason("");
-                                setESignPassword("");
-                                setESignError("");
-                              }}
-                            >
-                              Change Status
-                            </button>
+                                  const current = String(r.status);
+                                  setNewStatus(
+                                    options.map(String).includes(current)
+                                      ? current
+                                      : String(options[0] ?? "DRAFT"),
+                                  );
+                                  setReason("");
+                                  setESignPassword("");
+                                  setESignError("");
+                                }}
+                              >
+                                Change Status
+                              </button>
+                            )}
 
                             {isCorrectionImportant && (
                               <button
@@ -5207,13 +5473,7 @@ export default function AdminDashboard() {
                   selectedReport.formType === "APE" &&
                   selectedModalMode === "UPDATE"
                 ) &&
-                  (selectedReport.formType === "CHEMISTRY_MIX" ||
-                  selectedReport.formType === "COA"
-                    ? canUpdateThisChem(selectedReport, user)
-                    : selectedReport.formType === "STERILITY" ||
-                        selectedReport.formType === "APE"
-                      ? canUpdateThisSterility(selectedReport, user)
-                      : canUpdateThisMicro(selectedReport, user)) && (
+                  canUpdateAnyReport(selectedReport, user) && (
                     <button
                       className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
                       onClick={async () => {
@@ -5260,7 +5520,25 @@ export default function AdminDashboard() {
             </div>
 
             <div className="modal-body flex-1 min-h-0 overflow-y-auto px-6 py-4 max-h-[calc(90vh-72px)]">
-              {selectedReport?.formType === "MICRO_MIX" ? (
+              {isId(selectedReport) ? (
+                <IdentificationWorkspaceReport
+                  key={selectedReport.id}
+                  id={selectedReport.id}
+                  version={selectedReport.version}
+                  pane={selectedViewPane}
+                  mode="VIEW"
+                  onChanged={handleWorkspaceReportChanged}
+                />
+              ) : isSys(selectedReport) ? (
+                <SystemSuitabilityWorkspaceReport
+                  key={selectedReport.id}
+                  id={selectedReport.id}
+                  version={selectedReport.version}
+                  pane={selectedViewPane}
+                  mode="VIEW"
+                  onChanged={handleWorkspaceReportChanged}
+                />
+              ) : selectedReport?.formType === "MICRO_MIX" ? (
                 <MicroMixReportFormView
                   report={selectedReport as any}
                   onClose={() => setSelectedReport(null)}
@@ -6141,6 +6419,7 @@ export default function AdminDashboard() {
         onClose={() => {
           setWorkspaceOpen(false);
           setWorkspaceIds([]);
+          setWorkspaceLabSnapshots([]);
           setWorkspaceActiveId(null);
           setWorkspaceCorrectionKinds([]);
         }}

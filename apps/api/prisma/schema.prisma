@@ -2084,7 +2084,8 @@ model SystemSuitabilityReportDetails {
   report       Report @relation("SystemSuitabilityOwnReport", fields: [reportId], references: [id], onDelete: Cascade)
   sourceReport Report @relation("SystemSuitabilitySourceReport", fields: [sourceReportId], references: [id], onDelete: Restrict)
 
-  loginGroup SystemSuitabilityLogin? @relation(fields: [sysLoginNumber], references: [loginNumber], onDelete: Restrict, onUpdate: Restrict)
+  loginGroup  SystemSuitabilityLogin? @relation(fields: [sysLoginNumber], references: [loginNumber], onDelete: Restrict, onUpdate: Restrict)
+  corrections Json?
 
   @@index([sourceReportId, chapter])
   @@index([sysLoginNumber])
@@ -2138,6 +2139,13 @@ model IdentificationReport {
   updatedAt          DateTime                   @updatedAt
   attachments        IdentificationAttachment[]
   sourceReport       Report                     @relation("IdentificationSource", fields: [sourceReportId], references: [id], onDelete: Restrict)
+  corrections        Json?
+  testedBy           String?
+  testedByUserId     String?
+  testedDate         DateTime?
+  reviewedBy         String?
+  reviewedByUserId   String?
+  reviewedDate       DateTime?
 
   @@index([sourceReportId])
   @@index([status, updatedAt])
@@ -2162,4 +2170,18 @@ model IdentificationAttachment {
 
   @@unique([reportId, reportVersion, checksum])
   @@index([reportId, createdAt])
+}
+
+// Append to the CURRENT schema.prisma. No existing model is replaced.
+model ClientLabReportRelease {
+  kind               String
+  reportId           String
+  clientCode         String
+  reportVersion      Int
+  signedAttachmentId String?
+  releasedBy         String
+  releasedAt         DateTime @default(now())
+
+  @@id([kind, reportId])
+  @@index([clientCode, releasedAt])
 }

@@ -1,5 +1,5 @@
 import { ForbiddenException, Injectable } from '@nestjs/common';
-import { FormType, Prisma, UserRole } from '@prisma/client';
+import { FormType, Prisma, ReportStatus, UserRole } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import {
   repairSystemSuitabilityDashboard,
@@ -332,17 +332,20 @@ export class MicroDashboardService {
       mode: 'insensitive' as const,
     });
     if (status !== 'ALL') {
-      if (status !== 'UNDER_TESTING_REVIEW') idAnd.push({ id: { in: [] } });
-      else idAnd.push({ status: 'UNDER_TESTING_REVIEW' });
+      if (Object.values(ReportStatus).includes(status as ReportStatus))
+        idAnd.push({ status: status as ReportStatus });
+      else idAnd.push({ id: { in: [] } });
     }
-    if (
-      q &&
-      !['identification', 'id', 'under_testing_review'].some((v) =>
-        v.includes(q),
-      )
-    )
+    if (q && !['identification', 'id'].some((v) => v.includes(q)))
       idAnd.push({
         OR: [
+          ...Object.values(ReportStatus)
+            .filter(
+              (value) =>
+                value.toLowerCase().includes(q) ||
+                value.toLowerCase().replace(/_/g, ' ').includes(q),
+            )
+            .map((value) => ({ status: value })),
           { client: contains(q) },
           { clientCode: contains(q) },
           { description: contains(q) },

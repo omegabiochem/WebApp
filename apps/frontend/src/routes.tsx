@@ -1,5 +1,7 @@
 // src/routes.tsx
-import { createBrowserRouter } from "react-router-dom";
+import { createBrowserRouter, useNavigate, useParams } from "react-router-dom";
+import { useAuth } from "./context/AuthContext";
+import { ClientReleasedLabReport } from "./pages/LabReports/SystemSuitability60ReportFormView";
 import App from "./App";
 import Login from "./pages/Auth/Login";
 import Home from "./pages/Home";
@@ -65,6 +67,25 @@ import {
   IdentificationReportDetailsPage,
   IdentificationReportListPage,
 } from "./pages/LabReports/IdentificationReportFormView";
+
+function ReleasedOrLabDetails({ kind }: { kind: "SYS" | "ID" }) {
+  const { user } = useAuth();
+  const { id = "" } = useParams();
+  const navigate = useNavigate();
+  if (user?.role === "CLIENT")
+    return (
+      <ClientReleasedLabReport
+        kind={kind}
+        id={id}
+        onClose={() => navigate(`/clientDashboard?form=${kind}`)}
+      />
+    );
+  return kind === "SYS" ? (
+    <SystemSuitabilityDetailsPage />
+  ) : (
+    <IdentificationReportDetailsPage />
+  );
+}
 
 export const router = createBrowserRouter([
   {
@@ -313,8 +334,10 @@ export const router = createBrowserRouter([
         path: "reports/id-report/:id",
         element: (
           <RequireAuth>
-            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA"]}>
-              <IdentificationReportDetailsPage />
+            <RequireRole
+              roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA", "CLIENT"]}
+            >
+              <ReleasedOrLabDetails kind="ID" />
             </RequireRole>
           </RequireAuth>
         ),
@@ -364,8 +387,10 @@ export const router = createBrowserRouter([
         path: "reports/system-suitability/:id",
         element: (
           <RequireAuth>
-            <RequireRole roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA"]}>
-              <SystemSuitabilityDetailsPage />
+            <RequireRole
+              roles={["MICRO", "MC", "ADMIN", "SYSTEMADMIN", "QA", "CLIENT"]}
+            >
+              <ReleasedOrLabDetails kind="SYS" />
             </RequireRole>
           </RequireAuth>
         ),

@@ -1,6 +1,7 @@
 // USP 60: editable report, local types, template and printable layout.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { Eye, EyeOff } from "lucide-react";
 import { useBlocker, useNavigate, useLocation } from "react-router-dom";
 import { useAuth } from "../../context/AuthContext";
 import { api, API_URL, getToken } from "../../lib/api";
@@ -44,7 +45,106 @@ export type SuitabilityFields = {
   organisms: OrganismRow[];
   comments: string;
 };
+export type LabCorrection = {
+  id: string;
+  fieldKey: string;
+  message: string;
+  kind: "CORRECTION" | "CHANGE";
+  status: "OPEN" | "RESOLVED";
+  requestedByRole: string;
+  createdAt: string;
+  resolutionNote?: string;
+};
+// A successful resolution may remount the sheet (report version changes).
+// Remember it briefly so the new sheet can animate once, not on later opens.
+const pendingLabResolutions = new Map<string, number>();
+const LAB_RESOLUTION_ANIMATION_MS = 2500;
+export function markLabCorrectionResolved(id: string) {
+  const now = Date.now();
+  for (const [key, expiry] of pendingLabResolutions) {
+    if (expiry <= now) pendingLabResolutions.delete(key);
+  }
+  pendingLabResolutions.set(id, now + 30000);
+}
+export function useLabResolvedAnimation(items: LabCorrection[] | undefined) {
+  const previous = useRef(new Map<string, LabCorrection["status"]>());
+  const [active, setActive] = useState<Record<string, number>>({});
+  useEffect(() => {
+    const now = Date.now();
+    const next = new Map<string, LabCorrection["status"]>();
+    const fresh: Record<string, number> = {};
+    for (const item of items || []) {
+      next.set(item.id, item.status);
+      if (item.status !== "RESOLVED") continue;
+      const pending = pendingLabResolutions.get(item.id) || 0;
+      if (previous.current.get(item.id) === "OPEN" || pending > now) {
+        fresh[item.id] = now + LAB_RESOLUTION_ANIMATION_MS;
+        pendingLabResolutions.delete(item.id);
+      }
+    }
+    previous.current = next;
+    if (Object.keys(fresh).length) setActive((old) => ({ ...old, ...fresh }));
+  }, [items]);
+  useEffect(() => {
+    const expiries = Object.values(active);
+    if (!expiries.length) return;
+    const timer = window.setTimeout(
+      () => {
+        const now = Date.now();
+        setActive((old) =>
+          Object.fromEntries(
+            Object.entries(old).filter(([, expiry]) => expiry > now),
+          ),
+        );
+      },
+      Math.max(0, Math.min(...expiries) - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [active]);
+  return active;
+}
+export function labFieldState(
+  items: LabCorrection[] | undefined,
+  key: string,
+  missing = false,
+  animating: Record<string, number> = {},
+) {
+  const related = (items || []).filter((c) => c.fieldKey === key);
+  const open = related.some((c) => c.status === "OPEN");
+  const justResolved =
+    !open &&
+    !missing &&
+    related.some(
+      (c) => c.status === "RESOLVED" && (animating[c.id] || 0) > Date.now(),
+    );
+  return `${missing ? " lab-required-missing" : ""}${open ? " lab-correction-open" : justResolved ? " lab-correction-just-resolved" : ""}`;
+}
+export const LAB_FIELD_STYLES = `
+@media screen {
+ .lab-required-missing {outline:2px solid #dc2626!important;outline-offset:1px;background:#fff1f2!important;}
+ .lab-control-wrap {display:inline-flex;flex:1;min-width:0;max-width:100%;width:100%;vertical-align:middle;}
+ .sys-overall .lab-control-wrap {width:auto;}
+ .lab-correction-open:not(input,select,textarea),.lab-correction-just-resolved:not(.lab-required-missing),.lab-control-wrap:has(> .lab-correction-open),.lab-control-wrap:has(> .lab-correction-just-resolved:not(.lab-required-missing)) {position:relative;z-index:0;}
+ .lab-correction-open,.lab-control-wrap:has(> .lab-correction-open) {--lab-dash:#dc2626;}
+ .lab-correction-just-resolved,.lab-control-wrap:has(> .lab-correction-just-resolved:not(.lab-required-missing)) {--lab-dash:#16a34a;}
+ .lab-correction-open:not(input,select,textarea)::after,.lab-control-wrap:has(> .lab-correction-open)::after,.lab-correction-just-resolved:not(.lab-required-missing):not(input,select,textarea)::after,.lab-control-wrap:has(> .lab-correction-just-resolved:not(.lab-required-missing))::after {content:"";position:absolute;inset:-3px;border-radius:6px;pointer-events:none;z-index:10;background:linear-gradient(90deg,var(--lab-dash) 0 8px,transparent 8px 16px) 0 0/16px 2px repeat-x,linear-gradient(90deg,var(--lab-dash) 0 8px,transparent 8px 16px) 0 100%/16px 2px repeat-x,linear-gradient(0deg,var(--lab-dash) 0 8px,transparent 8px 16px) 0 0/2px 16px repeat-y,linear-gradient(0deg,var(--lab-dash) 0 8px,transparent 8px 16px) 100% 0/2px 16px repeat-y;}
+ .lab-correction-open:not(input,select,textarea)::after,.lab-control-wrap:has(> .lab-correction-open)::after {animation:lab-dash-move 1.05s linear infinite;}
+ .lab-correction-just-resolved:not(input,select,textarea)::after,.lab-control-wrap:has(> .lab-correction-just-resolved)::after {animation:lab-dash-move 1.25s linear 2,lab-resolution-hide 2.5s step-end forwards;}
+ @keyframes lab-resolution-hide {from{opacity:1;}to{opacity:0;}}
+ @keyframes lab-dash-move {to{background-position:16px 0,-16px 100%,0 16px,100% -16px;}}
+ .lab-correction-open:is(input,select,textarea):not(.lab-required-missing) {outline:none!important;}
+ .lab-correction-just-resolved:is(input,select,textarea):not(.lab-required-missing) {outline:none!important;}
+ .lab-selecting [data-lab-field] {cursor:crosshair;min-height:18px;min-width:18px;}
+ .lab-selecting [data-lab-field]:hover,.lab-selecting [data-lab-field]:focus-visible {outline:2px dashed #dc2626;outline-offset:2px;background:#fff1f2;}
+ .lab-selecting [data-lab-field][data-lab-selected="true"] {outline:2px dashed #dc2626;outline-offset:2px;}
+ @media(prefers-reduced-motion:reduce){.lab-correction-open:not(input,select,textarea)::after,.lab-control-wrap:has(> .lab-correction-open)::after{animation:none;}.lab-correction-just-resolved:not(input,select,textarea)::after,.lab-control-wrap:has(> .lab-correction-just-resolved)::after{animation:lab-resolution-hide 2.5s step-end forwards;}}
+ .lab-required-label {color:#b91c1c;font-size:10px;}
+}
+@media print { .lab-required-label,.lab-control-wrap {display:none!important;} }
+`;
+
 export type SuitabilityReport = SuitabilityFields & {
+  corrections?: LabCorrection[];
   id: string;
   formNumber: string;
   reportNumber: string | null;
@@ -229,6 +329,7 @@ const PRINT_AND_REPORT_STYLES = `
 `;
 
 export type SheetHeader = {
+  corrections?: LabCorrection[];
   client?: string | null;
   description?: string | null;
   lotNo?: string | null;
@@ -249,6 +350,7 @@ export type SheetProps = {
   bulkPrint?: boolean;
   formPreview?: boolean;
   topActions?: ReactNode;
+  signatureButtons?: LabSignatureButtons;
 };
 const TEXT_CONTROL = ["", "(+)", "(-)", "Inhibitory (-)", "N/A"] as const;
 const RESULT_OPTIONS = ["", "GROWTH", "NO GROWTH", "N/A"] as const;
@@ -257,7 +359,9 @@ function SelectCell({
   options,
   label,
   onChange,
+  fieldClass = "",
 }: {
+  fieldClass?: string;
   value: string;
   options: readonly string[];
   label: string;
@@ -266,18 +370,22 @@ function SelectCell({
   const all = value && !options.includes(value) ? [...options, value] : options;
   return (
     <>
-      <select
-        className="input-editable sys-control"
-        aria-label={label}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      >
-        {all.map((o) => (
-          <option key={o} value={o}>
-            {o || "Select"}
-          </option>
-        ))}
-      </select>
+      <span className="lab-control-wrap">
+        <select
+          className={`input-editable sys-control ${fieldClass}`}
+          aria-invalid={!value.trim()}
+          required
+          aria-label={label}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          {all.map((o) => (
+            <option key={o} value={o}>
+              {o || "Select"}
+            </option>
+          ))}
+        </select>
+      </span>
       <span className="sys-value sys-print-value">
         {label === "Overall result"
           ? value === "PASS"
@@ -318,7 +426,9 @@ function SystemSuitabilityReportFooter({
     }
   }, [header.reportId]);
   const released =
-    ["APPROVED", "FINAL_APPROVED", "LOCKED"].includes(header.status || "") &&
+    ["UNDER_CLIENT_REVIEW", "APPROVED", "FINAL_APPROVED", "LOCKED"].includes(
+      header.status || "",
+    ) &&
     !!header.testedBy &&
     !!header.testedDate &&
     !!header.reviewedBy &&
@@ -328,9 +438,11 @@ function SystemSuitabilityReportFooter({
       ? "VOID — NOT VALID"
       : formPreview
         ? "Blank testing form — not a test report"
-        : !released
-          ? `Status: ${header.status?.replaceAll("_", " ") || "DRAFT"} (not released)`
-          : null;
+        : header.status === "UNDER_CLIENT_REVIEW"
+          ? "Status: UNDER CLIENT REVIEW"
+          : !released
+            ? `Status: ${header.status?.replaceAll("_", " ") || "DRAFT"} (not released)`
+            : null;
   return (
     <footer className="sys-report-footer">
       <div className="sys-accreditation">
@@ -397,8 +509,39 @@ export function SystemSuitabilitySheet({
   bulkPrint = false,
   formPreview = false,
   topActions,
+  signatureButtons,
 }: SheetProps) {
   const editing = !!onChange;
+  const animating = useLabResolvedAnimation(
+    bulkPrint ? undefined : header.corrections,
+  );
+  const fieldClass = (key: string, value: unknown, required = true) =>
+    labFieldState(
+      bulkPrint ? undefined : header.corrections,
+      key,
+      editing && required && !String(value ?? "").trim(),
+      animating,
+    );
+  const fieldNote = (key: string, value: unknown, required = true) => {
+    const messages = (header.corrections || [])
+      .filter((c) => c.fieldKey === key && c.status === "OPEN")
+      .map((c) => c.message);
+    if (
+      bulkPrint ||
+      !editing ||
+      messages.length ||
+      !(required && !String(value ?? "").trim())
+    )
+      return null;
+    return (
+      <span
+        className="no-print sys-no-print lab-required-label block"
+        title={messages.join("; ")}
+      >
+        {messages.length ? "Correction requested" : "Required"}
+      </span>
+    );
+  };
   const set = <K extends keyof SuitabilityFields>(
     key: K,
     value: SuitabilityFields[K],
@@ -422,38 +565,67 @@ export function SystemSuitabilitySheet({
     label: string,
     cb: (v: string) => void,
     placeholder = "",
+    key = label === "Test reference" ? "testReference" : "testSopNo",
   ) =>
     editing ? (
       <>
-        <input
-          className="input-editable sys-control"
-          aria-label={label}
-          value={value}
-          maxLength={120}
-          placeholder={placeholder}
-          onChange={(e) => cb(e.target.value)}
-        />
+        <span className="lab-control-wrap">
+          <input
+            className={`input-editable sys-control ${fieldClass(key, value)}`}
+            aria-invalid={!value.trim()}
+            required
+            aria-label={label}
+            value={value}
+            maxLength={120}
+            placeholder={placeholder}
+            onChange={(e) => cb(e.target.value)}
+          />
+        </span>
+        {fieldNote(key, value)}
         <span className="sys-value sys-print-value">{value}</span>
       </>
     ) : (
-      <span className="sys-value">{value}</span>
+      <span
+        data-lab-field={key}
+        className={`sys-value ${fieldClass(key, value)}`}
+      >
+        {value}
+        {fieldNote(key, value)}
+      </span>
     );
   const date = (key: "dateTested" | "dateCompleted", label: string) =>
     editing ? (
       <>
-        <input
-          className="input-editable sys-control"
-          type="date"
-          aria-label={label}
-          value={fields[key]?.slice(0, 10) ?? ""}
-          onChange={(e) => set(key, e.target.value || null)}
-        />
+        <span className="lab-control-wrap">
+          <input
+            className={`input-editable sys-control ${fieldClass(key, fields[key], true)} ${editing && key === "dateCompleted" && fields.dateCompleted && fields.dateTested && fields.dateCompleted < fields.dateTested ? "lab-required-missing" : ""}`}
+            required
+            aria-invalid={
+              !fields[key] ||
+              (key === "dateCompleted" &&
+                !!fields.dateCompleted &&
+                !!fields.dateTested &&
+                fields.dateCompleted < fields.dateTested)
+            }
+            type="date"
+            aria-label={label}
+            value={fields[key]?.slice(0, 10) ?? ""}
+            onChange={(e) => set(key, e.target.value || null)}
+          />
+        </span>
+        {fieldNote(key, fields[key])}
         <span className="sys-value sys-print-value">
           {displayDate(fields[key])}
         </span>
       </>
     ) : (
-      <span className="sys-value">{displayDate(fields[key])}</span>
+      <span
+        data-lab-field={key}
+        className={`sys-value ${fieldClass(key, fields[key])}`}
+      >
+        {displayDate(fields[key])}
+        {fieldNote(key, fields[key])}
+      </span>
     );
   const field = (label: string, value: ReactNode) => (
     <div className="sys-field">
@@ -469,9 +641,23 @@ export function SystemSuitabilitySheet({
     const def = template.organisms.find((o) => o.key === r.key);
     const ctrl = (key: "positiveControl" | "negativeControl") => {
       const label = `${r.microorganism} ${key === "positiveControl" ? "positive" : "negative"} control`;
-      if (!editing) return <span className="sys-value">{r[key]}</span>;
+      if (!editing)
+        return (
+          <span
+            className={`sys-value ${fieldClass(`organisms:${r.key}:${key}`, r[key])}`}
+          >
+            {r[key]}
+            {fieldNote(`organisms:${r.key}:${key}`, r[key])}
+          </span>
+        );
       if (quantitative && key === "positiveControl")
-        return text(r[key], label, (v) => rowSet(r.key, key, v), "CFU count");
+        return text(
+          r[key],
+          label,
+          (v) => rowSet(r.key, key, v),
+          "CFU count",
+          `organisms:${r.key}:${key}`,
+        );
       const opts =
         key === "negativeControl"
           ? ["", "(-)", "(+)", "N/A"]
@@ -480,6 +666,7 @@ export function SystemSuitabilitySheet({
             : TEXT_CONTROL;
       return (
         <SelectCell
+          fieldClass={fieldClass(`organisms:${r.key}:${key}`, r[key])}
           value={r[key]}
           label={label}
           options={opts}
@@ -494,11 +681,20 @@ export function SystemSuitabilitySheet({
         </th>
         <td>{r.sampleDilution}</td>
         <td>{r.inoculumLevel}</td>
-        <td>{ctrl("positiveControl")}</td>
-        <td>{ctrl("negativeControl")}</td>
-        <td>
+        <td data-lab-field={`organisms:${r.key}:positiveControl`}>
+          {ctrl("positiveControl")}
+          {editing &&
+            fieldNote(`organisms:${r.key}:positiveControl`, r.positiveControl)}
+        </td>
+        <td data-lab-field={`organisms:${r.key}:negativeControl`}>
+          {ctrl("negativeControl")}
+          {editing &&
+            fieldNote(`organisms:${r.key}:negativeControl`, r.negativeControl)}
+        </td>
+        <td data-lab-field={`organisms:${r.key}:result`}>
           {editing && !quantitative ? (
             <SelectCell
+              fieldClass={fieldClass(`organisms:${r.key}:result`, r.result)}
               value={r.result}
               label={`${r.microorganism} result`}
               options={RESULT_OPTIONS}
@@ -510,8 +706,12 @@ export function SystemSuitabilitySheet({
               `${r.microorganism} result`,
               (v) => rowSet(r.key, "result", v),
               quantitative ? "CFU/gm" : "",
+              `organisms:${r.key}:result`,
             )
           )}
+          {editing &&
+            !quantitative &&
+            fieldNote(`organisms:${r.key}:result`, r.result)}
         </td>
       </tr>
     );
@@ -520,7 +720,13 @@ export function SystemSuitabilitySheet({
     <div className="sys-sign-block">
       <div className="sys-sign-row">
         <span className="sys-field-label">{label}:</span>
-        <span className="sys-sign-line">{name || "\u00a0"}</span>
+        <span className="sys-sign-line">
+          {name ||
+            (label === "TESTED BY"
+              ? signatureButtons?.tested
+              : signatureButtons?.reviewed) ||
+            "\u00a0"}
+        </span>
       </div>
       <div className="sys-sign-row">
         <span className="sys-field-label">DATE:</span>
@@ -538,6 +744,7 @@ export function SystemSuitabilitySheet({
             )
           : PRINT_AND_REPORT_STYLES}
       </style>
+      <style>{LAB_FIELD_STYLES}</style>
       {topActions}
       <header className="sys-letterhead">
         <h1>OMEGA / BIOCHEM LABORATORIES, INC.</h1>
@@ -647,10 +854,14 @@ export function SystemSuitabilitySheet({
         </thead>
         <tbody>{fields.organisms.map(renderRow)}</tbody>
       </table>
-      <div className="sys-overall">
+      <div
+        data-lab-field="result"
+        className={`sys-overall ${!editing ? fieldClass("result", fields.result) : ""}`}
+      >
         <span className="sys-field-label">Result:</span>{" "}
         {editing ? (
           <SelectCell
+            fieldClass={fieldClass("result", fields.result)}
             label="Overall result"
             value={fields.result || ""}
             options={["", "PASS", "FAIL"]}
@@ -665,9 +876,14 @@ export function SystemSuitabilitySheet({
         ) : (
           "Pending"
         )}
+        {fieldNote("result", fields.result)}
       </div>
-      <div className="sys-comments">
+      <div
+        data-lab-field="comments"
+        className={`sys-comments ${fieldClass("comments", fields.comments, false)}`}
+      >
         <div className="sys-field-label mb-1">Comments:</div>
+        {fieldNote("comments", fields.comments, false)}
         {editing ? (
           <>
             <textarea
@@ -921,6 +1137,18 @@ export function SystemSuitabilityEditor({
         <SystemSuitabilitySheet
           template={template}
           topActions={actions}
+          signatureButtons={
+            report && onSaved
+              ? labSignatureButtons(
+                  "SYS",
+                  report,
+                  suitabilityComplete(report),
+                  onSaved,
+                  dirty || saving,
+                  onBusyChange,
+                )
+              : undefined
+          }
           header={{
             client: report?.client ?? source?.client,
             description: report?.description ?? source?.description,
@@ -929,6 +1157,7 @@ export function SystemSuitabilityEditor({
             sourceFormNumber: report?.sourceFormNumber ?? source?.formNumber,
             reportId: report?.id,
             status: report?.status || "DRAFT",
+            corrections: report?.corrections,
             testedBy: report?.testedBy,
             testedDate: report?.testedDate,
             reviewedBy: report?.reviewedBy,
@@ -1354,154 +1583,386 @@ export function SystemSuitabilitySourcePicker() {
 // Proposed dedicated signature endpoint. The backend must verify the authenticated
 // actor, password, role, report version, completion, state transition and separation
 // of duties; it must assign signature names/dates and audit the action atomically.
-export function SystemSuitabilitySigning({
+
+export type LabSignatureReport = {
+  id: string;
+  reportNumber: string | null;
+  status: string;
+  version: number;
+  lockedAt?: string | null;
+  testedBy?: string | null;
+  testedDate?: string | null;
+  reviewedBy?: string | null;
+  reviewedDate?: string | null;
+  corrections?: LabCorrection[];
+};
+export type LabSignatureButtons = { tested?: ReactNode; reviewed?: ReactNode };
+export function LabElectronicAuthorization({
   report,
-  onSigned,
+  action,
+  onConfirm,
+  onClose,
   onBusyChange,
 }: {
-  report: SuitabilityReport;
-  onSigned: (updated: SuitabilityReport) => void;
+  report: Pick<LabSignatureReport, "reportNumber" | "status">;
+  action: "TESTED" | "REVIEWED" | "SUBMIT_QA" | "SUBMIT_ADMIN" | "REVIEW";
+  onConfirm: (reason: string, password: string) => Promise<void>;
+  onClose: () => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
   const { user } = useAuth();
-  const role = user?.role || "";
-  const [action, setAction] = useState<"TESTED" | "REVIEWED" | null>(null);
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const flight = useRef(false);
-  const complete = Boolean(
-    report.dateTested &&
-    report.dateCompleted &&
-    report.testSopNo?.trim() &&
-    report.testReference?.trim() &&
-    report.result &&
-    report.organisms.length === (report.chapter === "USP_61" ? 5 : 4) &&
-    report.organisms.every(
-      (r) =>
-        r.positiveControl.trim() && r.negativeControl.trim() && r.result.trim(),
-    ),
+  const field = action === "TESTED" || action === "REVIEWED";
+  const title =
+    action === "TESTED"
+      ? "Electronic Tested By Signature"
+      : action === "REVIEWED"
+        ? "Electronic Reviewed By Signature"
+        : "Electronic Review Authorization";
+  const meaning =
+    action === "TESTED"
+      ? "TESTED BY SIGNATURE"
+      : action === "REVIEWED"
+        ? "REVIEWED BY SIGNATURE"
+        : action === "SUBMIT_QA"
+          ? "UNDER QA REVIEW"
+          : action === "SUBMIT_ADMIN"
+            ? "UNDER ADMIN REVIEW"
+            : "UNDER CLIENT REVIEW";
+  const [reason, setReason] = useState(
+    field
+      ? `Electronic signature authorization for ${action === "TESTED" ? "Tested By" : "Reviewed By"}.`
+      : `Electronic signature authorization for status transition from ${report.status.replace(/_/g, " ")} to ${meaning}.`,
   );
-  const canTest =
-    ["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(role) &&
-    ["DRAFT", "UNDER_TESTING_REVIEW"].includes(report.status) &&
-    !report.lockedAt &&
-    !report.testedBy &&
-    !report.reviewedBy;
-  const canReview =
-    ["QA", "ADMIN", "SYSTEMADMIN"].includes(role) &&
-    ["UNDER_QA_FINAL_REVIEW", "UNDER_QA_REVIEW"].includes(report.status) &&
-    !report.lockedAt &&
-    Boolean(report.testedBy && report.testedDate) &&
-    !report.reviewedBy;
-  // Hide the signing controls until the saved report is complete.
-  if ((!canTest && !canReview) || !complete) return null;
-  const sign = async () => {
-    if (
-      flight.current ||
-      !action ||
-      !password ||
-      !complete ||
-      (action === "TESTED" ? !canTest : !canReview)
-    )
-      return;
+  const [password, setPassword] = useState(""),
+    [show, setShow] = useState(false),
+    [confirmed, setConfirmed] = useState(false),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  const [pos, setPos] = useState({ x: 0, y: 0 });
+  const drag = useRef<{
+      x: number;
+      y: number;
+      left: number;
+      top: number;
+    } | null>(null),
+    flight = useRef(false);
+  const busyRef = useRef(onBusyChange);
+  busyRef.current = onBusyChange;
+  useEffect(() => {
+    busyRef.current?.(true);
+    return () => busyRef.current?.(false);
+  }, []);
+  async function submit() {
+    if (flight.current || !confirmed || !reason.trim() || !password) return;
     flight.current = true;
     setBusy(true);
-    onBusyChange?.(true);
     setError("");
     try {
-      const updated = await api<SuitabilityReport>(
-        `${BASE}/${encodeURIComponent(report.id)}/sign`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            action,
-            expectedVersion: report.version,
-            eSignPassword: password,
-          }),
-        },
-      );
+      await onConfirm(reason.trim(), password);
       setPassword("");
-      setAction(null);
-      onSigned(updated);
+      onClose();
     } catch (e) {
       setPassword("");
-      setError(e instanceof Error ? e.message : "Unable to sign report.");
+      setError(e instanceof Error ? e.message : "Electronic signature failed");
     } finally {
-      setBusy(false);
-      onBusyChange?.(false);
       flight.current = false;
+      setBusy(false);
     }
-  };
-  return (
-    <div className="no-print sys-no-print mx-auto mt-4 flex max-w-[800px] flex-wrap items-center gap-2 text-sm">
-      {!action ? (
-        <>
-          <button
-            type="button"
-            className="px-4 py-2 rounded-md border bg-green-600 text-white hover:bg-green-700 disabled:opacity-60"
-            disabled={!complete}
-            onClick={() => {
-              setError("");
-              setAction(canTest ? "TESTED" : "REVIEWED");
-            }}
-          >
-            {canTest ? "Sign as Tested By" : "Sign as Reviewed By"}
-          </button>
-        </>
-      ) : (
-        <form
-          className="flex flex-wrap items-center gap-2"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void sign();
+  }
+  return createPortal(
+    <div
+      className="no-print fixed inset-0 z-[10050] flex items-center justify-center bg-black/40 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
+      <div
+        className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-xl"
+        style={{ transform: `translate(${pos.x}px, ${pos.y}px)` }}
+      >
+        <div
+          className="mb-4 flex items-start gap-3 cursor-move select-none touch-none"
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            drag.current = {
+              x: e.clientX,
+              y: e.clientY,
+              left: pos.x,
+              top: pos.y,
+            };
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            const v = drag.current;
+            if (v)
+              setPos({
+                x: Math.max(
+                  -window.innerWidth / 3,
+                  Math.min(window.innerWidth / 3, v.left + e.clientX - v.x),
+                ),
+                y: Math.max(
+                  -window.innerHeight / 4,
+                  Math.min(window.innerHeight / 4, v.top + e.clientY - v.y),
+                ),
+              });
+          }}
+          onPointerUp={() => {
+            drag.current = null;
+          }}
+          onPointerCancel={() => {
+            drag.current = null;
           }}
         >
-          <label
-            className="text-sm font-semibold"
-            htmlFor={`sys-sign-${report.id}`}
-          >
-            {action === "TESTED"
-              ? "Confirm testing signature"
-              : "Confirm review signature"}
-          </label>
+          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-blue-50 text-blue-700 ring-1 ring-blue-200">
+            🔐
+          </div>
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">{title}</h2>
+            <p className="mt-1 text-xs font-medium text-slate-500">
+              21 CFR Part 11 Electronic Signature Authorization
+            </p>
+          </div>
+        </div>
+        <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm">
+          <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-500">
+            Authorization Summary
+          </div>
+          <div className="space-y-2">
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Current Status</span>
+              <span className="text-right font-semibold text-slate-800">
+                {report.status.replace(/_/g, " ")}
+              </span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Action</span>
+              <span className="text-right font-semibold text-blue-700">
+                {meaning}
+              </span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Report No.</span>
+              <span className="text-right font-semibold text-slate-800">
+                {report.reportNumber || "Not assigned"}
+              </span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Signing By</span>
+              <span className="text-right font-semibold text-slate-800">
+                {user?.name || user?.email}
+              </span>
+            </div>
+          </div>
+        </div>
+        {field && (
+          <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            This action records the signer name and date only. The report status
+            will not change until the separate Approve button is clicked.
+          </p>
+        )}
+        <label className="mt-4 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
           <input
-            id={`sys-sign-${report.id}`}
-            className="rounded border px-2 py-1"
-            type="password"
+            type="checkbox"
+            disabled={busy}
+            checked={confirmed}
+            onChange={(e) => setConfirmed(e.target.checked)}
+            className="mt-0.5"
+          />
+          <span>
+            I confirm that this electronic signature represents my legally
+            binding authorization for this action.
+          </span>
+        </label>
+        <input
+          type="text"
+          aria-label="Reason for signature"
+          placeholder="Reason for signature"
+          value={reason}
+          maxLength={500}
+          disabled={busy}
+          onChange={(e) => setReason(e.target.value)}
+          className="mt-3 mb-3 w-full rounded-lg border px-3 py-2 text-sm ring-1 ring-inset ring-slate-200 focus:ring-2 focus:ring-blue-500"
+        />
+        <div className="relative">
+          <input
             autoComplete="current-password"
+            aria-label="E-sign password"
+            type={show ? "text" : "password"}
             value={password}
             disabled={busy}
             onChange={(e) => setPassword(e.target.value)}
-            required
+            className="w-full rounded border px-3 py-2 pr-10"
+            placeholder="Enter e-sign password"
           />
           <button
-            type="submit"
-            className="px-4 py-2 rounded-md border bg-green-600 text-white disabled:opacity-60"
-            disabled={busy || !password || !complete}
+            type="button"
+            disabled={busy}
+            onClick={() => setShow((v) => !v)}
+            className="absolute inset-y-0 right-0 flex items-center pr-3 text-slate-500 hover:text-slate-700 transition"
+            aria-label="Show or hide e-sign password"
           >
-            {busy ? "Signing…" : "Confirm signature"}
+            {show ? <EyeOff size={18} /> : <Eye size={18} />}
           </button>
+        </div>
+        {error && (
+          <div
+            role="alert"
+            className="mt-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700"
+          >
+            {error}
+          </div>
+        )}
+        <div className="mt-4 flex justify-end gap-2">
           <button
             type="button"
-            className="rounded-md border px-3 py-2 hover:bg-slate-50"
             disabled={busy}
-            onClick={() => {
-              setAction(null);
-              setPassword("");
-              setError("");
-            }}
+            onClick={onClose}
+            className="rounded-lg border px-4 py-2 text-sm hover:bg-slate-50"
           >
             Cancel
           </button>
-        </form>
+          <button
+            type="button"
+            disabled={busy || !confirmed || !reason.trim() || !password}
+            onClick={() => void submit()}
+            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50 flex items-center gap-2"
+          >
+            {busy ? (
+              <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-white/60 border-t-white" />
+            ) : null}
+            {busy
+              ? field
+                ? "Signing..."
+                : "Verifying..."
+              : field
+                ? "Verify & Sign"
+                : "Verify & Continue"}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+export function LabSignatureButton<T extends LabSignatureReport>({
+  kind,
+  report,
+  action,
+  disabled = false,
+  complete,
+  onSigned,
+  onBusyChange,
+}: {
+  kind: "SYS" | "ID";
+  report: T;
+  action: "TESTED" | "REVIEWED";
+  disabled?: boolean;
+  complete: boolean;
+  onSigned: (r: T) => void;
+  onBusyChange?: (busy: boolean) => void;
+}) {
+  const { user } = useAuth();
+  const [open, setOpen] = useState(false);
+  const tested = action === "TESTED";
+  const allowed =
+    !report.lockedAt &&
+    !report.reviewedBy &&
+    (tested
+      ? !report.testedBy &&
+        ["DRAFT", "UNDER_TESTING_REVIEW"].includes(report.status) &&
+        ["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(user?.role || "")
+      : !!report.testedBy &&
+        !!report.testedDate &&
+        report.status === "UNDER_ADMIN_REVIEW" &&
+        ["ADMIN", "SYSTEMADMIN"].includes(user?.role || ""));
+  if (!allowed) return null;
+  return (
+    <>
+      <button
+        type="button"
+        disabled={disabled || open}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (
+            !complete ||
+            report.corrections?.some((c) => c.status === "OPEN")
+          ) {
+            window.alert(
+              "Please complete all required fields and resolve corrections before e-signature.",
+            );
+            return;
+          }
+          setOpen(true);
+        }}
+        className={`no-print inline-flex items-center rounded-md border ${tested ? "border-blue-700 bg-blue-600 hover:bg-blue-700 focus:ring-blue-300" : "border-indigo-700 bg-indigo-600 hover:bg-indigo-700 focus:ring-indigo-300"} px-3 py-1 text-[11px] font-bold text-white shadow-sm transition focus:outline-none focus:ring-2 disabled:cursor-not-allowed disabled:opacity-50`}
+      >
+        Sign
+      </button>
+      {open && (
+        <LabElectronicAuthorization
+          report={report}
+          action={action}
+          onClose={() => setOpen(false)}
+          onBusyChange={onBusyChange}
+          onConfirm={async (reason, password) => {
+            const updated = await api<T>(
+              `/reports/${kind === "SYS" ? "system-suitability" : "identification"}/${encodeURIComponent(report.id)}/sign`,
+              {
+                method: "POST",
+                body: JSON.stringify({
+                  action,
+                  reason,
+                  eSignPassword: password,
+                  expectedVersion: report.version,
+                  confirmed: true,
+                }),
+              },
+            );
+            onSigned(updated);
+          }}
+        />
       )}
-      {error && (
-        <p role="alert" className="text-sm text-red-700">
-          {error}
-        </p>
-      )}
-    </div>
+    </>
+  );
+}
+export function labSignatureButtons<T extends LabSignatureReport>(
+  kind: "SYS" | "ID",
+  report: T,
+  complete: boolean,
+  onSigned: (r: T) => void,
+  disabled = false,
+  onBusyChange?: (busy: boolean) => void,
+): LabSignatureButtons {
+  return {
+    tested: (
+      <LabSignatureButton
+        key={`${report.id}:tested:${report.version}`}
+        {...{ kind, report, complete, onSigned, disabled, onBusyChange }}
+        action="TESTED"
+      />
+    ),
+    reviewed: (
+      <LabSignatureButton
+        key={`${report.id}:reviewed:${report.version}`}
+        {...{ kind, report, complete, onSigned, disabled, onBusyChange }}
+        action="REVIEWED"
+      />
+    ),
+  };
+}
+export function suitabilityComplete(r: SuitabilityReport) {
+  return !!(
+    r.dateTested &&
+    r.dateCompleted &&
+    r.dateCompleted >= r.dateTested &&
+    r.testSopNo?.trim() &&
+    r.testReference?.trim() &&
+    r.result &&
+    r.organisms.length === (r.chapter === "USP_61" ? 5 : 4) &&
+    r.organisms.every(
+      (x) =>
+        x.positiveControl.trim() && x.negativeControl.trim() && x.result.trim(),
+    )
   );
 }
 
@@ -1649,12 +2110,14 @@ export function SystemSuitabilityReadOnlySheet({
   pane = "REPORT",
   bulkPrint = false,
   sourceForm,
+  signatureButtons,
 }: {
   report: SuitabilityReport;
   template: ChapterTemplate;
   pane?: "FORM" | "REPORT";
   bulkPrint?: boolean;
   sourceForm?: SuitabilitySourceForm;
+  signatureButtons?: LabSignatureButtons;
 }) {
   if (pane === "FORM")
     return (
@@ -1668,6 +2131,7 @@ export function SystemSuitabilityReadOnlySheet({
     <SystemSuitabilitySheet
       template={template}
       bulkPrint={bulkPrint}
+      signatureButtons={bulkPrint ? undefined : signatureButtons}
       header={{
         client: report.client,
         description: report.description,
@@ -1676,6 +2140,7 @@ export function SystemSuitabilityReadOnlySheet({
         sourceFormNumber: report.sourceFormNumber,
         reportId: report.id,
         status: report.status,
+        corrections: report.corrections,
         testedBy: report.testedBy,
         testedDate: report.testedDate,
         reviewedBy: report.reviewedBy,
@@ -1982,14 +2447,9 @@ export function SystemSuitabilityViewer({
   pane,
   onPaneChange,
   isBulkPrint = false,
-  onChanged,
 }: SuitabilityViewProps & { template: ChapterTemplate }) {
   const [internalPane, setInternalPane] = useState<SuitabilityPane>("REPORT");
-  const [signed, setSigned] = useState<SuitabilityReport | null>(null);
-  const report =
-    signed?.id === initialReport.id && signed.version >= initialReport.version
-      ? signed
-      : initialReport;
+  const report = initialReport;
   const activePane = pane ?? internalPane;
   const sourceState = useSuitabilitySourceForm(
     report.parentReportId,
@@ -2007,11 +2467,13 @@ export function SystemSuitabilityViewer({
     ? `?returnTo=${encodeURIComponent(returnTo)}`
     : "";
   const canEdit =
-    ["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(user?.role || "") &&
-    ["DRAFT", "UNDER_TESTING_REVIEW"].includes(report.status) &&
     !report.lockedAt &&
-    !report.testedBy &&
-    !report.reviewedBy;
+    ((["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(user?.role || "") &&
+      ["DRAFT", "UNDER_TESTING_REVIEW"].includes(report.status)) ||
+      (["QA", "ADMIN", "SYSTEMADMIN"].includes(user?.role || "") &&
+        ["UNDER_QA_REVIEW", "UNDER_QA_FINAL_REVIEW"].includes(report.status)) ||
+      (["ADMIN", "SYSTEMADMIN"].includes(user?.role || "") &&
+        report.status === "UNDER_ADMIN_REVIEW"));
   const selectPane = (next: SuitabilityPane) => {
     if (pane === undefined) setInternalPane(next);
     onPaneChange?.(next);
@@ -2079,16 +2541,6 @@ export function SystemSuitabilityViewer({
         <SystemSuitabilityAttachments key={report.id} reportId={report.id} />
       ) : (
         <>
-          {!hideActions && activePane === "REPORT" && (
-            <SystemSuitabilitySigning
-              key={`${report.id}:${report.version}`}
-              report={report}
-              onSigned={(updated) => {
-                setSigned(updated);
-                onChanged?.(updated);
-              }}
-            />
-          )}
           <div className="sys-sheet-wrap">
             {activePane === "FORM" && !hideActions && sourceState?.data && (
               <style>{`@media print { body:not(:has(#bulk-print-root)):has(.sys-linked-source-form) * { visibility: hidden !important; } body:not(:has(#bulk-print-root)):has(.sys-linked-source-form) .sys-linked-source-form .sheet, body:not(:has(#bulk-print-root)):has(.sys-linked-source-form) .sys-linked-source-form .sheet * { visibility: visible !important; } body:not(:has(#bulk-print-root)):has(.sys-linked-source-form) .sys-linked-source-form .sheet { position: absolute; top: 0; left: 0; width: 100% !important; } .sys-sheet-wrap { overflow: visible !important; padding: 0 !important; } }`}</style>

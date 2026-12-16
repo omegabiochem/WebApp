@@ -43,9 +43,15 @@ import {
   SystemSuitabilityDashboardSheet,
   SystemSuitabilityWorkspaceReport,
 } from "../LabReports/SystemSuitability60ReportFormView";
-import { getIdentification, type IdentificationReport } from "../LabReports/IdentificationReportForm";
-import { IdentificationDashboardSheet, IdentificationWorkspaceReport } from "../LabReports/IdentificationReportFormView";
 
+import {
+  getIdentification,
+  type IdentificationReport,
+} from "../LabReports/IdentificationReportForm";
+import {
+  IdentificationDashboardSheet,
+  IdentificationWorkspaceReport,
+} from "../LabReports/IdentificationReportFormView";
 
 // -----------------------------
 // Types
@@ -179,12 +185,15 @@ const STERILITY_ONLY_STATUSES = [
 
 const SYS_ONLY_STATUSES = [
   "ALL",
-  "DRAFT",
   "UNDER_TESTING_REVIEW",
+  "UNDER_CLIENT_REVIEW",
   "UNDER_QA_REVIEW",
+  "UNDER_ADMIN_REVIEW",
   "APPROVED",
-  "LOCKED",
   "VOID",
+  "LOCKED",
+  "CORRECTION_REQUESTED",
+  "CHANGE_REQUESTED",
 ] as const;
 const ALL_STATUS_OPTIONS = [
   ...new Set<string>([
@@ -1510,8 +1519,7 @@ export default function MicroDashboard() {
   const correctionCloseTimerRef = React.useRef<number | null>(null);
 
   const statusOptions = useMemo(() => {
-    if (formFilter === "ID") return ["ALL", "UNDER_TESTING_REVIEW"] as const;
-    if (formFilter === "SYS") return SYS_ONLY_STATUSES;
+    if (formFilter === "ID" || formFilter === "SYS") return SYS_ONLY_STATUSES;
     if (formFilter === "ALL") return ALL_STATUS_OPTIONS;
     if (formFilter === "STERILITY" || formFilter === "APE") {
       return STERILITY_ONLY_STATUSES;
@@ -1712,8 +1720,12 @@ export default function MicroDashboard() {
     const role = user?.role as Role | undefined;
     if (isId(r))
       return (
-        r.status === "UNDER_TESTING_REVIEW" &&
-        ["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(role || "")
+        (r.status === "UNDER_TESTING_REVIEW" &&
+          ["MICRO", "MC", "ADMIN", "SYSTEMADMIN"].includes(role || "")) ||
+        (["UNDER_QA_REVIEW", "UNDER_QA_FINAL_REVIEW"].includes(r.status) &&
+          ["QA", "ADMIN", "SYSTEMADMIN"].includes(role || "")) ||
+        (r.status === "UNDER_ADMIN_REVIEW" &&
+          ["ADMIN", "SYSTEMADMIN"].includes(role || ""))
       );
     if (isSys(r)) {
       if (["DRAFT", "UNDER_TESTING_REVIEW"].includes(r.status)) {
@@ -1722,6 +1734,8 @@ export default function MicroDashboard() {
       if (["UNDER_QA_REVIEW", "UNDER_QA_FINAL_REVIEW"].includes(r.status)) {
         return ["QA", "ADMIN", "SYSTEMADMIN"].includes(role || "");
       }
+      if (r.status === "UNDER_ADMIN_REVIEW")
+        return ["ADMIN", "SYSTEMADMIN"].includes(role || "");
       return false;
     }
 
@@ -2757,7 +2771,15 @@ export default function MicroDashboard() {
 
     if (!selected.length) return;
     if (selected.some(isInternalReport)) {
-      toast.error("Corrections are not enabled for SYS or ID.");
+      if (selected.length !== 1) {
+        toast.error("Select one SYS or ID report for correction.");
+        return;
+      }
+      const r = selected[0];
+      const target = isId(r) ? "id-report" : "system-suitability";
+      navigate(
+        `/reports/${target}/${encodeURIComponent(r.id)}/edit?returnTo=${encodeURIComponent(location.pathname + location.search)}&correction=${encodeURIComponent(kinds[0])}`,
+      );
       return;
     }
 
@@ -2850,8 +2872,8 @@ export default function MicroDashboard() {
       s.includes("UNDER_DRAFT_REVIEW")
     );
   }
-  const selectedHasCorrectionLockedStatus = selectedReportObjects.some(
-    (r) => isInternalReport(r) || isCorrectionFlowStatus(String(r.status)),
+  const selectedHasCorrectionLockedStatus = selectedReportObjects.some((r) =>
+    isCorrectionFlowStatus(String(r.status)),
   );
 
   function getApeReportTab(parentId: string): ApeReportTab {
@@ -3693,7 +3715,9 @@ export default function MicroDashboard() {
               }}
               disabled={
                 !selectedIds.length ||
-                selectedReportObjects.some(isInternalReport) ||
+                selectedHasCorrectionLockedStatus ||
+                (selectedReportObjects.some(isInternalReport) &&
+                  selectedReportObjects.length !== 1) ||
                 printingBulk
               }
               className={classNames(

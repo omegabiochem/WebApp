@@ -1,3 +1,4 @@
+import { releasedDashboardRows } from 'src/reports/reports.service';
 import { ForbiddenException, Injectable } from '@nestjs/common';
 import { FormType, Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
@@ -134,10 +135,40 @@ export class ClientDashboardService {
     const dateField = safeDateField(query.dateField);
 
     // Required on every tier (including the numeric-range fallback).
+    // Only client submission/report families are eligible. SYS and ID are
+    // internal lab reports, even when the source belongs to this client.
+    // Match both the family and projection type to exclude stale SYS rows
+    // written as MICRO_REPORT by older dashboard rebuilds.
     const where: Prisma.DashboardReportWhereInput = {
       clientCode: user.clientCode,
+      OR: [
+        {
+          sourceType: 'MICRO_REPORT',
+          formType: {
+            in: ['MICRO_MIX', 'MICRO_MIX_WATER', 'STERILITY', 'APE'],
+          },
+        },
+        {
+          sourceType: 'CHEMISTRY_REPORT',
+          formType: { in: ['CHEMISTRY_MIX', 'COA'] },
+        },
+      ],
     };
-    const mappedForm = mapFormFilter(query.form || 'ALL');
+    const requestedForm = String(query.form || 'ALL')
+      .trim()
+      .toUpperCase();
+    const mappedForm = mapFormFilter(requestedForm);
+    const releaseFamily = [
+      'SYS',
+      'SYSTEM_SUITABILITY',
+      'ID',
+      'ID_REPORT',
+    ].includes(requestedForm);
+    const includeReleased = requestedForm === 'ALL' || releaseFamily;
+    // Unsupported filters must not fall back to ALL (including SYS and ID).
+    if (requestedForm !== 'ALL' && !mappedForm && !releaseFamily) {
+      return { rows: [], total: 0, page: 1, perPage, totalPages: 1 };
+    }
     if (mappedForm) where.formType = mappedForm;
     if (query.status && query.status !== 'ALL') where.status = query.status;
 
@@ -176,6 +207,140 @@ export class ClientDashboardService {
       { [sortBy]: sortDir },
       { id: 'asc' },
     ];
+
+    // QA-reviewed client-visible lab reports use the existing version-bound release record.
+    // Check the active database client identity before retrieving released rows.
+    if (includeReleased) {
+      const activeClient = await this.prisma.user.findUnique({
+        where: { id: user.userId },
+        select: { active: true, role: true, clientCode: true },
+      });
+      if (
+        !activeClient?.active ||
+        activeClient.role !== UserRole.CLIENT ||
+        activeClient.clientCode !== user.clientCode
+      )
+        throw new ForbiddenException('Active client account required');
+      const released = (
+        await releasedDashboardRows(this.prisma, user.clientCode)
+      ).filter((r) => {
+        if (
+          releaseFamily &&
+          r.formType !==
+            (['SYS', 'SYSTEM_SUITABILITY'].includes(requestedForm)
+              ? 'SYSTEM_SUITABILITY'
+              : 'ID_REPORT')
+        )
+          return false;
+        if (query.status && query.status !== 'ALL' && r.status !== query.status)
+          return false;
+        if (q && !r.searchableText.includes(q)) return false;
+        if (
+          client &&
+          ![r.client, r.clientCode].some((v) =>
+            String(v ?? '')
+              .toLowerCase()
+              .includes(client.toLowerCase()),
+          )
+        )
+          return false;
+        if (
+          reportSearch &&
+          ![r.formNumber, r.reportNumber].some((v) =>
+            String(v ?? '')
+              .toLowerCase()
+              .includes(reportSearch.toLowerCase()),
+          )
+        )
+          return false;
+        const date =
+          dateField === 'createdAt'
+            ? r.createdAt
+            : dateField === 'updatedAt'
+              ? r.updatedAt
+              : r.dateSent;
+        if ((gte || lt) && (!date || (gte && date < gte) || (lt && date >= lt)))
+          return false;
+        if (
+          hasNumericRange &&
+          !isInRange(
+            extractSequence(
+              rangeType === 'FORM' ? r.formNumber : r.reportNumber,
+            ),
+            rangeType === 'FORM' ? query.formFrom : query.reportFrom,
+            rangeType === 'FORM' ? query.formTo : query.reportTo,
+          )
+        )
+          return false;
+        return true;
+      });
+      if (releaseFamily || released.length) {
+        // For a mixed page, merge the matching legacy rows before sorting and pagination.
+        // Legacy-only queries retain the existing optimized database paging path.
+        const legacy = releaseFamily
+          ? []
+          : await this.prisma.dashboardReport.findMany({ where, orderBy });
+        const matching = hasNumericRange
+          ? legacy.filter((r) =>
+              isInRange(
+                extractSequence(
+                  rangeType === 'FORM' ? r.formNumber : r.reportNumber,
+                ),
+                rangeType === 'FORM' ? query.formFrom : query.reportFrom,
+                rangeType === 'FORM' ? query.formTo : query.reportTo,
+              ),
+            )
+          : legacy;
+        const combined = [...matching, ...released];
+        const priority = (r: (typeof combined)[number]) =>
+          PRIORITY_STATUSES.includes(r.status) && !discardedSet.has(r.sourceId)
+            ? 0
+            : pinOrder.has(r.sourceId)
+              ? 1
+              : 2;
+        const sortValue = (r: (typeof combined)[number]) =>
+          sortBy === 'formNumber'
+            ? r.formNumber
+            : sortBy === 'createdAt'
+              ? r.createdAt
+              : sortBy === 'updatedAt'
+                ? r.updatedAt
+                : r.dateSent;
+        combined.sort((a, b) => {
+          const tier = priority(a) - priority(b);
+          if (tier) return tier;
+          if (priority(a) === 1)
+            return pinOrder.get(a.sourceId)! - pinOrder.get(b.sourceId)!;
+          const av = sortValue(a),
+            bv = sortValue(b);
+          if (av == null && bv != null) return sortDir === 'asc' ? 1 : -1;
+          if (bv == null && av != null) return sortDir === 'asc' ? -1 : 1;
+          const c =
+            av == null
+              ? 0
+              : av instanceof Date && bv instanceof Date
+                ? +av - +bv
+                : String(av) < String(bv)
+                  ? -1
+                  : String(av) > String(bv)
+                    ? 1
+                    : 0;
+          return (sortDir === 'asc' ? c : -c) || a.id.localeCompare(b.id);
+        });
+        const total = combined.length,
+          totalPages = Math.max(1, Math.ceil(total / perPage)),
+          safePage = Math.min(page, totalPages);
+        return {
+          rows: combined
+            .slice((safePage - 1) * perPage, safePage * perPage)
+            .map(mapDashboardRow),
+          total,
+          page: safePage,
+          perPage,
+          totalPages,
+        };
+      }
+    }
 
     // Legacy numeric sequence extraction cannot be expressed as a normal
     // Prisma where clause. Preserve its exact behavior until a numeric

@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import {
   AttachmentKind,
+  type IdentificationReport,
   ReportStatus,
   UserRole,
   Prisma,
@@ -35,6 +36,15 @@ import {
   syncSystemSuitabilityDashboard,
 } from 'src/dashboards/dashboard-report-sync.service';
 import { WorkflowReminderService } from 'src/notifications/workflow-reminder.service';
+import { StorageService } from '../storage/storage.service';
+import {
+  validateAttachmentSignature,
+  validateAttachmentSize,
+  validateAttachmentType,
+} from '../attachments/attachment-upload.policy';
+import * as fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
 
 // ----------------------------
 // Which roles may edit which fields (unchanged)
@@ -1148,6 +1158,7 @@ export class ReportsService {
     private readonly reportNotifications: ReportNotificationsService,
     private readonly dashboardSync: DashboardReportSyncService,
     private readonly workflowReminders: WorkflowReminderService,
+    private readonly storage: StorageService,
   ) {}
 
   /**
@@ -3130,7 +3141,7 @@ export class ReportsService {
   }
 
   private get suitability() {
-    return new SystemSuitabilityService(this.prisma, this.esign);
+    return new SystemSuitabilityService(this.prisma);
   }
 
   suitabilitySources(
@@ -3221,7 +3232,109 @@ export class ReportsService {
     body: unknown,
     ip?: string,
   ) {
-    return this.suitability.sign(this.suitabilityActor(user, ip), id, body);
+    return this.clientLabRelease.sign(user, 'SYS', id, body, ip);
+  }
+  // Client release endpoints: existing ReportsModule, isolated from lab-only reads.
+  private get clientLabRelease() {
+    return new ClientLabReleaseOperations(
+      this.prisma,
+      this.storage,
+      this.esign,
+    );
+  }
+
+  clientLabReleaseState(user: ClientReleaseActor, kind: string, id: string) {
+    return this.clientLabRelease.state(user, kind, id);
+  }
+  clientLabReleasePublish(
+    user: ClientReleaseActor,
+    kind: string,
+    id: string,
+    body: any,
+    ip?: string,
+  ) {
+    return this.clientLabRelease.release(user, kind, id, body, ip);
+  }
+  clientLabReleaseRevoke(
+    user: ClientReleaseActor,
+    kind: string,
+    id: string,
+    body: any,
+    ip?: string,
+  ) {
+    return this.clientLabRelease.revoke(user, kind, id, body, ip);
+  }
+  clientLabReleaseRead(user: ClientReleaseActor, kind: string, id: string) {
+    return this.clientLabRelease.read(user, kind, id);
+  }
+  clientLabReleaseFile(
+    user: ClientReleaseActor,
+    kind: string,
+    id: string,
+    attId: string,
+  ) {
+    return this.clientLabRelease.file(user, kind, id, attId);
+  }
+
+  // Identification Report: same module, isolated from legacy and SYS workflows.
+  private get identification() {
+    return new IdentificationReportOperations(this.prisma, this.storage);
+  }
+
+  identificationSources(user: IdentificationActor, q: unknown, page: unknown) {
+    return this.identification.sources(user, q, page);
+  }
+
+  identificationList(user: IdentificationActor, q: unknown, page: unknown) {
+    return this.identification.list(user, q, page);
+  }
+
+  identificationGet(user: IdentificationActor, id: string) {
+    return this.identification.get(user, id);
+  }
+
+  identificationCreate(user: IdentificationActor, body: unknown, ip?: string) {
+    return this.identification.create(user, body, ip);
+  }
+
+  identificationUpdate(
+    user: IdentificationActor,
+    id: string,
+    body: unknown,
+    ip?: string,
+  ) {
+    return this.identification.update(user, id, body, ip);
+  }
+
+  identificationSign(
+    user: IdentificationActor,
+    id: string,
+    body: unknown,
+    ip?: string,
+  ) {
+    return this.clientLabRelease.sign(user, 'ID', id, body, ip);
+  }
+
+  identificationAttachments(user: IdentificationActor, id: string) {
+    return this.identification.attachments(user, id);
+  }
+
+  identificationAttachmentFile(
+    user: IdentificationActor,
+    id: string,
+    attId: string,
+  ) {
+    return this.identification.attachmentFile(user, id, attId);
+  }
+
+  identificationUpload(
+    user: IdentificationActor,
+    id: string,
+    file: Express.Multer.File,
+    expectedVersion: unknown,
+    ip?: string,
+  ) {
+    return this.identification.upload(user, id, file, expectedVersion, ip);
   }
 }
 
@@ -3520,6 +3633,7 @@ function ownDto(r: OwnRow) {
     result: d.result,
     organisms: d.organisms,
     comments: d.comments,
+    corrections: labCorrections(d.corrections),
     status: r.status,
     version: r.version,
     lockedAt: r.lockedAt,
@@ -3556,10 +3670,7 @@ function yearNY() {
   );
 }
 class SystemSuitabilityService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly esign: ESignService,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
   private async authorize(actor: Actor, write = false) {
     if (!(write ? WRITE_ROLES : READ_ROLES).includes(actor.role))
       throw new ForbiddenException('Access denied');
@@ -4021,75 +4132,1190 @@ class SystemSuitabilityService {
       return ownDto(after);
     });
   }
+}
 
-  async sign(actor: Actor, reportId: string, raw: unknown) {
-    await this.authorize(actor);
-    const id = V.id(reportId, 'report ID');
-    const body = V.object(raw);
-    const version = V.expectedVersion(body.expectedVersion);
+// Dedicated Identification implementation (same service file, no new provider).
+type IdentificationActor = { userId: string; role: UserRole };
+const ID_TESTERS: readonly UserRole[] = [
+  UserRole.MICRO,
+  UserRole.MC,
+  UserRole.ADMIN,
+  UserRole.SYSTEMADMIN,
+];
+const ID_REVIEWERS: readonly UserRole[] = [
+  UserRole.QA,
+  UserRole.ADMIN,
+  UserRole.SYSTEMADMIN,
+];
+const ID_SOURCE_DETAIL = {
+  select: {
+    client: true,
+    description: true,
+    lotNo: true,
+    formulaNo: true,
+    dateSent: true,
+  },
+} as const;
+const ID_WATER_DETAIL = {
+  select: { client: true, description: true, lotNo: true, dateSent: true },
+} as const;
+const ID_SOURCE_INCLUDE = {
+  microMix: ID_SOURCE_DETAIL,
+  microMixWater: ID_WATER_DETAIL,
+  sterility: ID_SOURCE_DETAIL,
+  ape: ID_SOURCE_DETAIL,
+  apeValidationReport: ID_SOURCE_DETAIL,
+  apeReport: ID_SOURCE_DETAIL,
+} satisfies Prisma.ReportInclude;
+const ID_ELIGIBLE: Prisma.ReportWhereInput = {
+  formType: {
+    in: [
+      FormType.MICRO_MIX,
+      FormType.MICRO_MIX_WATER,
+      FormType.STERILITY,
+      FormType.APE,
+    ],
+  },
+  status: {
+    notIn: [
+      ReportStatus.DRAFT,
+      ReportStatus.UNDER_DRAFT_REVIEW,
+      ReportStatus.VOID,
+    ],
+  },
+  OR: [
+    {
+      reportType: null,
+      formType: FormType.MICRO_MIX,
+      microMix: { isNot: null },
+    },
+    {
+      reportType: null,
+      formType: FormType.MICRO_MIX_WATER,
+      microMixWater: { isNot: null },
+    },
+    {
+      reportType: null,
+      formType: FormType.STERILITY,
+      sterility: { isNot: null },
+    },
+    { reportType: null, formType: FormType.APE, ape: { isNot: null } },
+    {
+      reportType: ReportType.APE_VALIDATION_REPORT,
+      formType: FormType.APE,
+      apeValidationReport: { isNot: null },
+    },
+    {
+      reportType: ReportType.APE_REPORT,
+      formType: FormType.APE,
+      apeReport: { isNot: null },
+    },
+  ],
+};
+type IdentificationSourceRow = Prisma.ReportGetPayload<{
+  include: typeof ID_SOURCE_INCLUDE;
+}>;
+function identificationSourceDto(r: IdentificationSourceRow) {
+  const d =
+    r.reportType === ReportType.APE_VALIDATION_REPORT
+      ? r.apeValidationReport
+      : r.reportType === ReportType.APE_REPORT
+        ? r.apeReport
+        : r.formType === FormType.MICRO_MIX
+          ? r.microMix
+          : r.formType === FormType.MICRO_MIX_WATER
+            ? r.microMixWater
+            : r.formType === FormType.STERILITY
+              ? r.sterility
+              : r.ape;
+  if (!d) throw new NotFoundException('Source report details are missing');
+  return {
+    id: r.id,
+    formType: r.formType,
+    reportType: r.reportType,
+    formNumber: r.formNumber,
+    reportNumber: r.reportNumber,
+    clientCode: r.clientCode,
+    ...d,
+    formulaNo:
+      'formulaNo' in d && typeof d.formulaNo === 'string' ? d.formulaNo : null,
+  };
+}
+function idObject(v: unknown): Record<string, unknown> {
+  if (!v || typeof v !== 'object' || Array.isArray(v))
+    throw new BadRequestException('Expected an object');
+  return v as Record<string, unknown>;
+}
+function idString(v: unknown, field: string, max = 250) {
+  if (typeof v !== 'string' || v.length > max)
+    throw new BadRequestException(`Invalid ${field}`);
+  return v.trim();
+}
+function identificationId(v: unknown) {
+  const s = idString(v, 'ID', 100);
+  if (!/^[a-zA-Z0-9_-]+$/.test(s)) throw new BadRequestException('Invalid ID');
+  return s;
+}
+function idDate(v: unknown, key: string) {
+  if (v === null || v === '') return null;
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v))
+    throw new BadRequestException(`Invalid ${key}`);
+  const d = new Date(`${v}T00:00:00.000Z`);
+  if (!Number.isFinite(+d) || d.toISOString().slice(0, 10) !== v)
+    throw new BadRequestException(`Invalid ${key}`);
+  return d;
+}
+function idVersion(v: unknown) {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1)
+    throw new BadRequestException('Invalid expectedVersion');
+  return v;
+}
+const ID_TEXT_FIELDS = [
+  'testReference',
+  'idKitLotNo',
+  'orderNo',
+  'idKit',
+  'gramStain',
+  'result',
+  'confidenceLevel',
+  'comments',
+] as const;
+function idFields(b: Record<string, unknown>) {
+  const t = Object.fromEntries(
+    ID_TEXT_FIELDS.map((k) => [
+      k,
+      idString(b[k], k, k === 'comments' ? 4000 : k === 'result' ? 1000 : 250),
+    ]),
+  ) as Record<(typeof ID_TEXT_FIELDS)[number], string>;
+  const dateTested = idDate(b.dateTested, 'dateTested');
+  const dateCompleted = idDate(b.dateCompleted, 'dateCompleted');
+  const idKitExpiryDate = idDate(b.idKitExpiryDate, 'idKitExpiryDate');
+  if (dateTested && dateCompleted && dateCompleted < dateTested)
+    throw new BadRequestException('Completion cannot precede testing');
+  return { ...t, dateTested, dateCompleted, idKitExpiryDate };
+}
+function idPaging(q: unknown, page: unknown) {
+  const search = typeof q === 'string' ? q.trim().slice(0, 150) : '';
+  const n = Number(page ?? 1);
+  const p = Number.isSafeInteger(n) && n > 0 ? Math.min(n, 10000) : 1;
+  return { search, skip: (p - 1) * 25, take: 26 };
+}
+function identificationDto(r: IdentificationReport) {
+  const { requestId: _requestId, ...rest } = r;
+  return rest;
+}
+function identificationJson(v: unknown): Prisma.InputJsonValue {
+  return JSON.parse(JSON.stringify(v)) as Prisma.InputJsonValue;
+}
+
+class IdentificationReportOperations {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+  ) {}
+  private async auth(
+    actor: IdentificationActor,
+    allowed: readonly UserRole[] = [...ID_TESTERS, ...ID_REVIEWERS],
+    db: Prisma.TransactionClient = this.prisma,
+  ) {
+    if (!actor?.userId || !actor.role)
+      throw new UnauthorizedException('Authentication required');
+    if (!allowed.includes(actor.role))
+      throw new ForbiddenException('Laboratory access required');
+    const user = await db.user.findUnique({
+      where: { id: actor.userId },
+      select: {
+        active: true,
+        role: true,
+        name: true,
+        userId: true,
+        email: true,
+      },
+    });
+    if (!user?.active || user.role !== actor.role)
+      throw new ForbiddenException('Active role does not match user');
+    return user;
+  }
+  private async audit(
+    tx: Prisma.TransactionClient,
+    actor: IdentificationActor,
+    ip: string | undefined,
+    action: string,
+    before: IdentificationReport | null,
+    after: IdentificationReport,
+    reason: string,
+  ) {
+    await tx.auditTrail.create({
+      data: {
+        action,
+        details: reason,
+        entity: 'IdentificationReport',
+        entityId: after.id,
+        userId: actor.userId,
+        role: actor.role,
+        ipAddress: ip,
+        clientCode: null,
+        reportNumber: after.reportNumber,
+        changes: identificationJson({ before, after }),
+      },
+    });
+  }
+  async sources(actor: IdentificationActor, q: unknown, page: unknown) {
+    await this.auth(actor, ID_TESTERS);
+    const { search, skip, take } = idPaging(q, page);
+    const s = { contains: search, mode: 'insensitive' as const };
+    const d = {
+      OR: [{ client: s }, { description: s }, { lotNo: s }, { formulaNo: s }],
+    };
+    const where: Prisma.ReportWhereInput = search
+      ? {
+          OR: [
+            { formNumber: s },
+            { reportNumber: s },
+            { clientCode: s },
+            { microMix: { is: d } },
+            {
+              microMixWater: {
+                is: { OR: [{ client: s }, { description: s }, { lotNo: s }] },
+              },
+            },
+            { sterility: { is: d } },
+            { ape: { is: d } },
+            { apeValidationReport: { is: d } },
+            { apeReport: { is: d } },
+          ],
+        }
+      : {};
+    const rows = await this.prisma.report.findMany({
+      where: { AND: [ID_ELIGIBLE, where] },
+      include: ID_SOURCE_INCLUDE,
+      skip,
+      take,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+    return {
+      items: rows.slice(0, 25).map(identificationSourceDto),
+      hasMore: rows.length > 25,
+    };
+  }
+  async list(actor: IdentificationActor, q: unknown, page: unknown) {
+    await this.auth(actor);
+    const { search, skip, take } = idPaging(q, page);
+    const s = { contains: search, mode: 'insensitive' as const };
+    const rows = await this.prisma.identificationReport.findMany({
+      where: search
+        ? {
+            OR: [
+              { reportNumber: s },
+              { sourceReportNumber: s },
+              { sourceFormNumber: s },
+              { client: s },
+              { description: s },
+              { lotNo: s },
+              { formulaNo: s },
+            ],
+          }
+        : {},
+      skip,
+      take,
+      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+    });
+    return {
+      items: rows.slice(0, 25).map(identificationDto),
+      hasMore: rows.length > 25,
+    };
+  }
+  async get(actor: IdentificationActor, id: string) {
+    await this.auth(actor);
+    const r = await this.prisma.identificationReport.findUnique({
+      where: { id: identificationId(id) },
+    });
+    if (!r) throw new NotFoundException('ID report not found');
+    return identificationDto(r);
+  }
+  async create(actor: IdentificationActor, body: unknown, ip?: string) {
+    await this.auth(actor, ID_TESTERS);
+    const b = idObject(body);
+    const sourceReportId = identificationId(b.sourceReportId);
+    const requestId = identificationId(b.requestId);
+    return this.prisma.$transaction(async (tx) => {
+      await this.auth(actor, ID_TESTERS, tx);
+      await tx.$queryRaw`SELECT "id" FROM "Report" WHERE "id" = ${sourceReportId} FOR UPDATE`;
+      const replay = await tx.identificationReport.findUnique({
+        where: { requestId },
+      });
+      if (replay) {
+        if (
+          replay.sourceReportId !== sourceReportId ||
+          replay.createdBy !== actor.userId
+        )
+          throw new ConflictException('Request ID already used');
+        return identificationDto(replay);
+      }
+      const source = await tx.report.findFirst({
+        where: { AND: [ID_ELIGIBLE, { id: sourceReportId }] },
+        include: ID_SOURCE_INCLUDE,
+      });
+      if (!source) throw new NotFoundException('Eligible source not found');
+      const d = identificationSourceDto(source);
+      const year = Number(
+        new Intl.DateTimeFormat('en-US', {
+          year: 'numeric',
+          timeZone: 'America/New_York',
+        }).format(new Date()),
+      );
+      const [seq] = await tx.$queryRaw<
+        { lastNumber: number }[]
+      >`INSERT INTO "IdentificationReportSequence" ("year","lastNumber") VALUES (${year},1) ON CONFLICT ("year") DO UPDATE SET "lastNumber"="IdentificationReportSequence"."lastNumber"+1 RETURNING "lastNumber"`;
+      if (!seq || seq.lastNumber > 9999)
+        throw new ConflictException('ID yearly sequence exhausted');
+      const reportNumber = `ID-${year}${String(seq.lastNumber).padStart(4, '0')}`;
+      const r = await tx.identificationReport.create({
+        data: {
+          reportNumber,
+          requestId,
+          sourceReportId,
+          sourceFormNumber: d.formNumber,
+          sourceReportNumber: d.reportNumber,
+          clientCode: d.clientCode,
+          client: d.client,
+          description: d.description,
+          lotNo: d.lotNo,
+          formulaNo: d.formulaNo,
+          dateSent: d.dateSent,
+          createdBy: actor.userId,
+          updatedBy: actor.userId,
+        },
+      });
+      await this.audit(
+        tx,
+        actor,
+        ip,
+        'IDENTIFICATION_CREATED',
+        null,
+        r,
+        'Created from selected source report',
+      );
+      return identificationDto(r);
+    });
+  }
+  async update(
+    actor: IdentificationActor,
+    id: string,
+    body: unknown,
+    ip?: string,
+  ) {
+    await this.auth(actor, ID_TESTERS);
+    id = identificationId(id);
+    const b = idObject(body);
+    const version = idVersion(b.expectedVersion);
+    const data = idFields(b);
+    const reason = idString(b.reason, 'reason', 500);
+    if (!reason) throw new BadRequestException('Change reason required');
+    return this.prisma.$transaction(async (tx) => {
+      await this.auth(actor, ID_TESTERS, tx);
+      const before = await tx.identificationReport.findUnique({
+        where: { id },
+      });
+      if (!before) throw new NotFoundException('ID report not found');
+      const changed = await tx.identificationReport.updateMany({
+        where: {
+          id,
+          version,
+          status: ReportStatus.UNDER_TESTING_REVIEW,
+          lockedAt: null,
+          testedByUserId: null,
+          reviewedByUserId: null,
+        },
+        data: { ...data, version: { increment: 1 }, updatedBy: actor.userId },
+      });
+      if (changed.count !== 1)
+        throw new ConflictException(
+          'Report changed or locked. Reload before editing',
+        );
+      const after = await tx.identificationReport.findUniqueOrThrow({
+        where: { id },
+      });
+      await this.audit(
+        tx,
+        actor,
+        ip,
+        'IDENTIFICATION_UPDATED',
+        before,
+        after,
+        reason,
+      );
+      return identificationDto(after);
+    });
+  }
+
+  async attachments(actor: IdentificationActor, id: string) {
+    await this.get(actor, id);
+    return this.prisma.identificationAttachment.findMany({
+      where: { reportId: id },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        filename: true,
+        reportVersion: true,
+        createdAt: true,
+      },
+    });
+  }
+  async attachmentFile(actor: IdentificationActor, id: string, attId: string) {
+    await this.get(actor, id);
+    const a = await this.prisma.identificationAttachment.findFirst({
+      where: { id: identificationId(attId), reportId: id },
+    });
+    if (!a) throw new NotFoundException('Attachment not found');
+    await this.storage.stat(a.storageKey);
+    const stream = await this.storage.createReadStream(a.storageKey);
+    const ext = path.extname(a.filename).toLowerCase();
+    return {
+      stream,
+      filename: a.filename,
+      mime:
+        ext === '.pdf'
+          ? 'application/pdf'
+          : ext === '.png'
+            ? 'image/png'
+            : 'image/jpeg',
+    };
+  }
+  async upload(
+    actor: IdentificationActor,
+    id: string,
+    file: Express.Multer.File,
+    expectedVersion: unknown,
+    ip?: string,
+  ) {
+    await this.auth(actor, ID_TESTERS);
+    id = identificationId(id);
+    const version = idVersion(Number(expectedVersion));
+    const initial = await this.prisma.identificationReport.findUnique({
+      where: { id },
+    });
+    if (
+      !initial ||
+      initial.version !== version ||
+      initial.lockedAt ||
+      initial.status !== ReportStatus.UNDER_TESTING_REVIEW
+    )
+      throw new ConflictException('Report changed or unavailable; reload');
+    if (!file?.buffer) throw new BadRequestException('File required');
+    validateAttachmentType(file);
+    validateAttachmentSize(file);
+    const dir = await fs.mkdtemp(path.join(tmpdir(), 'omega-id-'));
+    const local = path.join(dir, 'upload');
+    let storageKey: string | undefined;
+    let committed = false;
+    try {
+      await fs.writeFile(local, file.buffer);
+      await validateAttachmentSignature(local, file.originalname);
+      const checksum = createHash('sha256').update(file.buffer).digest('hex');
+      storageKey = await this.storage.put({
+        filePath: local,
+        filename: file.originalname,
+        subdir: `identification-reports/${id}`,
+      });
+      const a = await this.prisma.$transaction(async (tx) => {
+        await this.auth(actor, ID_TESTERS, tx);
+        await tx.$queryRaw`SELECT "id" FROM "IdentificationReport" WHERE "id" = ${id} FOR UPDATE`;
+        const r = await tx.identificationReport.findUnique({ where: { id } });
+        if (
+          !r ||
+          r.version !== version ||
+          r.lockedAt ||
+          r.status !== ReportStatus.UNDER_TESTING_REVIEW
+        )
+          throw new ConflictException('Report changed or unavailable; reload');
+        const a = await tx.identificationAttachment.create({
+          data: {
+            reportId: id,
+            reportVersion: version,
+            filename: file.originalname,
+            storageKey: storageKey!,
+            checksum,
+            createdBy: actor.userId,
+          },
+        });
+        await tx.auditTrail.create({
+          data: {
+            action: 'IDENTIFICATION_ATTACHMENT_UPLOADED',
+            entity: 'IdentificationReport',
+            entityId: id,
+            details:
+              'Physical signed copy or supporting evidence uploaded (not verified)',
+            userId: actor.userId,
+            role: actor.role,
+            ipAddress: ip,
+            reportNumber: r.reportNumber,
+            changes: {
+              attachmentId: a.id,
+              filename: a.filename,
+              checksum,
+              reportVersion: version,
+            },
+          },
+        });
+        return {
+          id: a.id,
+          filename: a.filename,
+          reportVersion: a.reportVersion,
+          createdAt: a.createdAt,
+        };
+      });
+      committed = true;
+      return a;
+    } catch (e: any) {
+      if (e?.code === 'P2002')
+        throw new ConflictException(
+          'Duplicate attachment for this report version',
+        );
+      throw e;
+    } finally {
+      if (storageKey && !committed)
+        await this.storage.delete(storageKey).catch(() => {});
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+// Client release operations (kept in the existing reports service file).
+type ClientReleaseKind = 'SYS' | 'ID';
+
+type LabCorrection = {
+  id: string;
+  requestId: string;
+  fieldKey: string;
+  message: string;
+  kind: 'CORRECTION' | 'CHANGE';
+  status: 'OPEN' | 'RESOLVED';
+  requestedByRole: UserRole;
+  requestedByUserId: string;
+  createdAt: string;
+  requestVersion: number;
+  previousStatus: ReportStatus;
+  acceptedVersion?: number;
+  resolutionNote?: string;
+  resolvedByUserId?: string;
+  resolvedAt?: string;
+};
+function labCorrections(value: unknown): LabCorrection[] {
+  return Array.isArray(value)
+    ? value.filter(
+        (v): v is LabCorrection =>
+          !!v &&
+          typeof v === 'object' &&
+          typeof v.id === 'string' &&
+          typeof v.fieldKey === 'string' &&
+          ['OPEN', 'RESOLVED'].includes(v.status),
+      )
+    : [];
+}
+function labHasOpenCorrections(value: unknown) {
+  return labCorrections(value).some((c) => c.status === 'OPEN');
+}
+const LAB_PENDING_STATUSES = ['CORRECTION_REQUESTED', 'CHANGE_REQUESTED'];
+const LAB_REQUEST_STATUSES = [
+  'UNDER_TESTING_REVIEW',
+  'UNDER_QA_REVIEW',
+  'UNDER_QA_FINAL_REVIEW',
+  'UNDER_ADMIN_REVIEW',
+  'UNDER_CLIENT_REVIEW',
+  'APPROVED',
+  'FINAL_APPROVED',
+];
+const LAB_ID_FIELDS = [
+  ['dateTested', 'Date tested'],
+  ['dateCompleted', 'Date completed'],
+  ['testReference', 'Test reference'],
+  ['idKitLotNo', 'ID kit lot #'],
+  ['idKitExpiryDate', 'ID kit expiry date'],
+  ['orderNo', 'Order #'],
+  ['idKit', 'ID kit'],
+  ['gramStain', 'Gram stain'],
+  ['result', 'Result'],
+  ['confidenceLevel', 'Confidence level'],
+  ['comments', 'Comments'],
+] as const;
+function labCorrectionFields(kind: ClientReleaseKind, data: object) {
+  if (kind === 'ID')
+    return LAB_ID_FIELDS.map(([key, label]) => ({ key, label }));
+  const fields = [
+    ['dateTested', 'Date tested'],
+    ['dateCompleted', 'Date completed'],
+    ['testReference', 'Test reference'],
+    ['testSopNo', 'SOP #'],
+    ['result', 'Overall result'],
+    ['comments', 'Comments'],
+  ].map(([key, label]) => ({ key, label }));
+  const organisms = (data as { organisms?: unknown }).organisms;
+  if (Array.isArray(organisms))
+    for (const row of organisms) {
+      if (
+        !row ||
+        typeof row.key !== 'string' ||
+        typeof row.microorganism !== 'string'
+      )
+        continue;
+      for (const [key, label] of [
+        ['positiveControl', 'positive control'],
+        ['negativeControl', 'negative control'],
+        ['result', 'result'],
+      ])
+        fields.push({
+          key: `organisms:${row.key}:${key}`,
+          label: `${row.microorganism} — ${label}`,
+        });
+    }
+  return fields;
+}
+function labClientCorrections(value: unknown) {
+  return labCorrections(value).map(
+    ({
+      id,
+      fieldKey,
+      message,
+      kind,
+      status,
+      requestedByRole,
+      createdAt,
+      resolutionNote,
+    }) => ({
+      id,
+      fieldKey,
+      message,
+      kind,
+      status,
+      requestedByRole,
+      createdAt,
+      resolutionNote,
+    }),
+  );
+}
+
+type ClientReleaseActor = {
+  userId: string;
+  role: UserRole;
+  clientCode?: string;
+};
+type ClientReleaseDb = Prisma.TransactionClient;
+const CLIENT_RELEASE_REVIEW_ROLES = [
+  UserRole.QA,
+  UserRole.ADMIN,
+  UserRole.SYSTEMADMIN,
+] as UserRole[];
+const CLIENT_RELEASE_ADMIN_ROLES: readonly UserRole[] = [
+  UserRole.ADMIN,
+  UserRole.SYSTEMADMIN,
+];
+const CLIENT_RELEASE_APPROVED_STATUSES = [
+  'UNDER_CLIENT_REVIEW',
+  'APPROVED',
+  'FINAL_APPROVED',
+  'LOCKED',
+  'VOID',
+  ...LAB_PENDING_STATUSES,
+];
+const CLIENT_RELEASE_TEST_ROLES: readonly UserRole[] = [
+  UserRole.MICRO,
+  UserRole.MC,
+  UserRole.ADMIN,
+  UserRole.SYSTEMADMIN,
+];
+const CLIENT_RELEASE_SOURCE_TYPES = [
+  'MICRO_MIX',
+  'MICRO_MIX_WATER',
+  'STERILITY',
+  'APE',
+];
+function clientReleaseKindOf(value: string): ClientReleaseKind {
+  if (value !== 'SYS' && value !== 'ID')
+    throw new NotFoundException('Unknown report family');
+  return value;
+}
+async function clientReleaseIdentity(
+  db: ClientReleaseDb,
+  actor: ClientReleaseActor,
+  reviewer = false,
+) {
+  if (!actor?.userId) throw new ForbiddenException('Authentication required');
+  const u = await db.user.findUnique({
+    where: { id: actor.userId },
+    select: { active: true, role: true, clientCode: true },
+  });
+  if (!u?.active || u.role !== actor.role)
+    throw new ForbiddenException('Active role required');
+  if (
+    reviewer
+      ? !CLIENT_RELEASE_REVIEW_ROLES.includes(u.role)
+      : u.role !== UserRole.CLIENT ||
+        !u.clientCode ||
+        u.clientCode !== actor.clientCode
+  )
+    throw new ForbiddenException('Access denied');
+  return u;
+}
+async function loadClientReleaseReport(
+  db: ClientReleaseDb,
+  kind: ClientReleaseKind,
+  id: string,
+) {
+  if (kind === 'SYS') {
+    const r = await db.report.findFirst({
+      where: {
+        id,
+        formType: 'SYSTEM_SUITABILITY',
+        reportType: 'SYSTEM_SUITABILITY_REPORT',
+      },
+      include: { systemSuitability: true },
+    });
+    const d = r?.systemSuitability;
+    if (!r || !d) throw new NotFoundException('Report not found');
+    return {
+      kind,
+      id,
+      clientCode: r.clientCode,
+      sourceId: d.sourceReportId,
+      version: r.version,
+      status: r.status,
+      lockedAt: r.lockedAt,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+      approved:
+        CLIENT_RELEASE_APPROVED_STATUSES.includes(r.status) &&
+        !!r.lockedAt &&
+        !!d.testedBy &&
+        !!d.testedDate &&
+        !!d.reviewedBy &&
+        !!d.reviewedDate &&
+        !!d.testedByUserId &&
+        !!d.reviewedByUserId &&
+        d.testedByUserId !== d.reviewedByUserId,
+      testedByUserId: d.testedByUserId,
+      reviewedByUserId: d.reviewedByUserId,
+      testedSigned: !!(d.testedBy && d.testedDate && d.testedByUserId),
+      reviewedSigned: !!(d.reviewedBy && d.reviewedDate && d.reviewedByUserId),
+      complete:
+        !!d.dateTested &&
+        !!d.dateCompleted &&
+        d.dateCompleted >= d.dateTested &&
+        !!d.testReference.trim() &&
+        !!d.testSopNo.trim() &&
+        !!d.result &&
+        Array.isArray(d.organisms) &&
+        d.organisms.length === (d.chapter === 'USP_61' ? 5 : 4) &&
+        d.organisms.every(
+          (row: any) =>
+            !!row?.positiveControl?.trim() &&
+            !!row?.negativeControl?.trim() &&
+            !!row?.result?.trim(),
+        ),
+      corrections: labCorrections(d.corrections),
+      data: {
+        id,
+        formNumber: r.formNumber,
+        reportNumber: d.sysLoginNumber ?? r.reportNumber,
+        parentReportId: d.sourceReportId,
+        sourceFormNumber: d.sourceFormNumber,
+        sourceReportNumber: d.sourceReportNumber,
+        chapter: d.chapter,
+        client: d.client,
+        description: d.description,
+        lotNo: d.lotNo,
+        testReference: d.testReference,
+        testSopNo: d.testSopNo,
+        dateTested: d.dateTested,
+        dateCompleted: d.dateCompleted,
+        result: d.result,
+        organisms: d.organisms,
+        comments: d.comments,
+        status: r.status,
+        version: r.version,
+        lockedAt: r.lockedAt,
+        testedBy: d.testedBy,
+        testedDate: d.testedDate,
+        reviewedBy: d.reviewedBy,
+        reviewedDate: d.reviewedDate,
+      },
+    };
+  }
+  const r = await db.identificationReport.findUnique({ where: { id } });
+  if (!r) throw new NotFoundException('Report not found');
+  const {
+    reportNumber,
+    sourceReportId,
+    sourceFormNumber,
+    sourceReportNumber,
+    client,
+    description,
+    lotNo,
+    formulaNo,
+    dateTested,
+    dateCompleted,
+    testReference,
+    idKitLotNo,
+    idKitExpiryDate,
+    orderNo,
+    idKit,
+    gramStain,
+    result,
+    confidenceLevel,
+    comments,
+    status,
+    version,
+    lockedAt,
+  } = r;
+  return {
+    kind,
+    id,
+    clientCode: r.clientCode,
+    sourceId: sourceReportId,
+    version,
+    status,
+    lockedAt,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    approved: CLIENT_RELEASE_APPROVED_STATUSES.includes(status) && !!lockedAt,
+    testedByUserId: r.testedByUserId,
+    reviewedByUserId: r.reviewedByUserId,
+    testedSigned: !!(r.testedBy && r.testedDate && r.testedByUserId),
+    reviewedSigned: !!(r.reviewedBy && r.reviewedDate && r.reviewedByUserId),
+    corrections: labCorrections(r.corrections),
+    complete:
+      !!dateTested &&
+      !!dateCompleted &&
+      dateCompleted >= dateTested &&
+      !!idKitExpiryDate &&
+      [
+        testReference,
+        idKitLotNo,
+        orderNo,
+        idKit,
+        gramStain,
+        result,
+        confidenceLevel,
+      ].every((v) => !!v?.trim()),
+    data: {
+      id,
+      reportNumber,
+      sourceReportId,
+      sourceFormNumber,
+      sourceReportNumber,
+      client,
+      description,
+      lotNo,
+      formulaNo,
+      dateTested,
+      dateCompleted,
+      testReference,
+      idKitLotNo,
+      idKitExpiryDate,
+      orderNo,
+      idKit,
+      gramStain,
+      result,
+      confidenceLevel,
+      comments,
+      status,
+      version,
+      lockedAt,
+      testedBy: r.testedBy,
+      testedDate: r.testedDate,
+      reviewedBy: r.reviewedBy,
+      reviewedDate: r.reviewedDate,
+    },
+  };
+}
+// Check current source ownership; APE children resolve to their original submission.
+async function clientReleaseSourceForm(
+  db: ClientReleaseDb,
+  sourceId: string,
+  clientCode: string,
+) {
+  const include = {
+    microMix: true,
+    microMixWater: true,
+    sterility: true,
+    ape: true,
+  } as const;
+  let r = await db.report.findFirst({
+    where: { id: sourceId, clientCode },
+    include,
+  });
+  if (
+    !r ||
+    !CLIENT_RELEASE_SOURCE_TYPES.includes(r.formType) ||
+    r.status === 'VOID'
+  )
+    throw new NotFoundException('Source form unavailable');
+  if (
+    r.reportType === 'APE_VALIDATION_REPORT' ||
+    r.reportType === 'APE_REPORT'
+  ) {
+    if (r.formType !== 'APE' || !r.parentReportId)
+      throw new NotFoundException('Source form unavailable');
+    r = await db.report.findFirst({
+      where: {
+        id: r.parentReportId,
+        clientCode,
+        formType: 'APE',
+        reportType: null,
+      },
+      include,
+    });
+  }
+  if (!r || r.reportType || r.status === 'VOID')
+    throw new NotFoundException('Source form unavailable');
+  const d = r.microMix ?? r.microMixWater ?? r.sterility ?? r.ape;
+  if (!d) throw new NotFoundException('Source form unavailable');
+  // Only submission fields are returned, never internal results, comments, signatures or audit data.
+  const keys = [
+    'client',
+    'dateSent',
+    'typeOfTest',
+    'sampleType',
+    'formulaNo',
+    'description',
+    'lotNo',
+    'manufactureDate',
+    'samplingDate',
+    'idNo',
+    'volumeTested',
+    'tbc_spec',
+    'tmy_spec',
+  ];
+  const raw = d as unknown as Record<string, unknown>;
+  const fields = Object.fromEntries(
+    keys.filter((k) => k in raw).map((k) => [k, raw[k]]),
+  );
+  // Keep submission test selections/specifications without leaking results.
+  if (Array.isArray(raw.pathogens))
+    fields.pathogens = raw.pathogens
+      .filter((x) => x && typeof x === 'object' && !Array.isArray(x))
+      .map((x) => {
+        const p = x as Record<string, unknown>;
+        return {
+          key: p.key,
+          label: p.label,
+          checked: p.checked,
+          grams: p.grams,
+          spec: p.spec,
+          result: '',
+        };
+      });
+  return {
+    ...fields,
+    dateSent: d.dateSent,
+    id: r.id,
+    formType: r.formType,
+    formNumber: r.formNumber,
+    reportNumber: r.reportNumber,
+    clientCode: r.clientCode,
+    status: 'SUBMITTED_BY_CLIENT',
+    reportType: null,
+    version: r.version,
+  };
+}
+async function clientReleaseSignedEvidence(
+  db: ClientReleaseDb,
+  id: string,
+  version: number,
+  attId: string | null,
+) {
+  if (!attId) return null;
+  return db.identificationAttachment.findFirst({
+    where: { id: attId, reportId: id, reportVersion: version },
+  });
+}
+async function authorizeClientRelease(
+  db: ClientReleaseDb,
+  kind: ClientReleaseKind,
+  id: string,
+  clientCode: string,
+) {
+  const release = await db.clientLabReportRelease.findUnique({
+    where: { kind_reportId: { kind, reportId: id } },
+  });
+  if (!release || release.clientCode !== clientCode)
+    throw new NotFoundException('Released report not found');
+  const r = await loadClientReleaseReport(db, kind, id);
+  if (
+    r.clientCode !== clientCode ||
+    r.version !== release.reportVersion ||
+    !r.approved
+  )
+    throw new NotFoundException('Released report not found');
+  const source = await clientReleaseSourceForm(db, r.sourceId, clientCode);
+  const evidence =
+    kind === 'ID'
+      ? await clientReleaseSignedEvidence(
+          db,
+          id,
+          r.version,
+          release.signedAttachmentId,
+        )
+      : null;
+  if (
+    kind === 'ID' &&
+    !evidence &&
+    !(
+      r.testedSigned &&
+      r.reviewedSigned &&
+      r.testedByUserId !== r.reviewedByUserId
+    )
+  )
+    throw new NotFoundException('Released report not found');
+  if (kind === 'ID' && release.signedAttachmentId && !evidence)
+    throw new NotFoundException('Released report not found');
+  return { r, release, source, evidence };
+}
+// Only client-specific, explicitly released current versions participate in client paging.
+export async function releasedDashboardRows(
+  db: ClientReleaseDb,
+  clientCode: string,
+) {
+  const releases = await db.clientLabReportRelease.findMany({
+    where: { clientCode },
+  });
+  const rows = await Promise.all(
+    releases.map(async (release) => {
+      try {
+        const { r, source } = await authorizeClientRelease(
+          db,
+          clientReleaseKindOf(release.kind),
+          release.reportId,
+          clientCode,
+        );
+        const d = r.data;
+        return {
+          id: `${r.kind}:${r.id}`,
+          sourceId: r.id,
+          sourceType: 'CLIENT_LAB_RELEASE',
+          formType: r.kind === 'SYS' ? 'SYSTEM_SUITABILITY' : 'ID_REPORT',
+          formNumber: d.sourceFormNumber,
+          reportNumber: d.reportNumber,
+          clientCode,
+          client: d.client,
+          description: d.description,
+          lotNo: d.lotNo,
+          formulaNo: 'formulaNo' in d ? d.formulaNo : null,
+          dateSent: source.dateSent ? new Date(String(source.dateSent)) : null,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+          status: r.status === 'FINAL_APPROVED' ? 'APPROVED' : r.status,
+          version: r.version,
+          typeOfTest:
+            r.kind === 'SYS' && 'chapter' in d
+              ? String(d.chapter).replace('_', ' ')
+              : 'Identification',
+          sourceLockedAt: r.lockedAt,
+          searchableText: [
+            d.sourceFormNumber,
+            d.sourceReportNumber,
+            d.reportNumber,
+            d.client,
+            d.description,
+            d.lotNo,
+            'formulaNo' in d ? d.formulaNo : null,
+            r.kind,
+            r.status,
+            r.status.replace(/_/g, ' '),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase(),
+        };
+      } catch (e) {
+        if (e instanceof NotFoundException) return null;
+        throw e;
+      }
+    }),
+  );
+  return rows.filter((r): r is NonNullable<typeof r> => r !== null);
+}
+class ClientLabReleaseOperations {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+    private readonly esign: ESignService,
+  ) {}
+
+  // Signature and approval are intentionally separate. Never accept names/dates from the browser.
+  async sign(
+    actor: ClientReleaseActor,
+    kind: ClientReleaseKind,
+    id: string,
+    raw: unknown,
+    ip?: string,
+  ) {
+    const body = idObject(raw);
+    const version = idVersion(body.expectedVersion);
     const action = body.action;
     if (action !== 'TESTED' && action !== 'REVIEWED')
       throw new BadRequestException('Invalid signature action');
     const testing = action === 'TESTED';
-    const roles: readonly UserRole[] = testing
-      ? WRITE_ROLES
-      : [UserRole.QA, UserRole.ADMIN, UserRole.SYSTEMADMIN];
-    if (!roles.includes(actor.role))
-      throw new ForbiddenException('Signature role not permitted');
+    const roles = testing
+      ? CLIENT_RELEASE_TEST_ROLES
+      : CLIENT_RELEASE_ADMIN_ROLES;
+    const reason = idString(body.reason, 'signature reason', 500);
     const password = body.eSignPassword;
-    if (typeof password !== 'string' || !password || password.length > 1024)
-      throw new BadRequestException('Electronic signature password required');
-    await this.esign.verifyPassword(actor.id, password);
+    if (
+      !reason ||
+      body.confirmed !== true ||
+      typeof password !== 'string' ||
+      !password ||
+      password.length > 1024
+    )
+      throw new BadRequestException(
+        'Signature confirmation, reason and password required',
+      );
+    await this.labIdentity(this.prisma, actor, roles);
+    await this.esign.verifyPassword(actor.userId, password);
     return this.prisma.$transaction(async (tx) => {
-      const before = await tx.report.findFirst({
-        where: { AND: [OWN, { id }] },
-        include: OWN_INCLUDE,
-      });
-      if (!before?.systemSuitability)
-        throw new NotFoundException('Report not found');
-      const d = before.systemSuitability;
-      const from = before.status;
-      const allowedFrom: readonly ReportStatus[] = testing
-        ? [ReportStatus.DRAFT, ReportStatus.UNDER_TESTING_REVIEW]
-        : [ReportStatus.UNDER_QA_FINAL_REVIEW, ReportStatus.UNDER_QA_REVIEW];
-      const to = testing ? ReportStatus.UNDER_QA_REVIEW : ReportStatus.APPROVED;
+      if (kind === 'SYS')
+        await tx.$queryRaw`SELECT "id" FROM "Report" WHERE "id"=${id} FOR UPDATE`;
+      else
+        await tx.$queryRaw`SELECT "id" FROM "IdentificationReport" WHERE "id"=${id} FOR UPDATE`;
+      await this.labIdentity(tx, actor, roles);
+      const r = await loadClientReleaseReport(tx, kind, id);
+      const allowed = testing
+        ? ['DRAFT', 'UNDER_TESTING_REVIEW']
+        : ['UNDER_ADMIN_REVIEW'];
       if (
-        !allowedFrom.includes(from) ||
-        before.version !== version ||
-        before.lockedAt ||
-        d.reviewedBy ||
-        (testing
-          ? !!d.testedBy
-          : !d.testedBy || !d.testedDate || !d.testedByUserId)
+        r.version !== version ||
+        !allowed.includes(r.status) ||
+        r.lockedAt ||
+        labHasOpenCorrections(r.corrections) ||
+        r.reviewedSigned ||
+        r.data.reviewedBy ||
+        (testing ? !!r.data.testedBy : !r.testedSigned)
       )
         throw new ConflictException(
-          'Report is not eligible for this signature. Reload the report.',
+          'Report changed or is not eligible for signing',
         );
-      if (!testing && d.testedByUserId === actor.id)
-        throw new ForbiddenException(
-          'The tester cannot review their own report',
-        );
-      const validated = V.fields(
-        {
-          ...d,
-          dateTested: d.dateTested?.toISOString().slice(0, 10) ?? null,
-          dateCompleted: d.dateCompleted?.toISOString().slice(0, 10) ?? null,
-        },
-        d.chapter,
-      );
-      if (
-        !validated.dateTested ||
-        !validated.dateCompleted ||
-        !validated.result ||
-        !validated.organisms.every(
-          (r) => r.positiveControl && r.negativeControl && r.result,
-        )
-      )
+      if (!r.complete)
         throw new BadRequestException(
-          'Complete all testing fields before signing',
+          'Complete all mandatory fields before signing',
         );
-      const signer = await tx.user.findUnique({
-        where: { id: actor.id },
+      if (!testing && r.testedByUserId === actor.userId)
+        throw new ForbiddenException('Tester cannot review their own report');
+      if (kind === 'SYS') {
+        const d = await tx.systemSuitabilityReportDetails.findUniqueOrThrow({
+          where: { reportId: id },
+        });
+        V.fields(
+          {
+            ...d,
+            dateTested: d.dateTested?.toISOString().slice(0, 10) ?? null,
+            dateCompleted: d.dateCompleted?.toISOString().slice(0, 10) ?? null,
+          },
+          d.chapter,
+        );
+      }
+      const signer = await tx.user.findUniqueOrThrow({
+        where: { id: actor.userId },
         select: {
           name: true,
           userId: true,
@@ -4098,71 +5324,837 @@ class SystemSuitabilityService {
           role: true,
         },
       });
-      if (!signer?.active || signer.role !== actor.role)
+      if (!signer.active || signer.role !== actor.role)
         throw new ForbiddenException('Signer is no longer authorized');
       const name = signer.name?.trim() || signer.userId?.trim() || signer.email;
       const now = new Date();
-      const changed = await tx.report.updateMany({
-        where: { AND: [OWN, { id, version, status: from, lockedAt: null }] },
-        data: {
-          status: to,
-          version: { increment: 1 },
-          updatedBy: actor.id,
-          ...(!testing ? { lockedAt: now } : {}),
-        },
-      });
-      if (changed.count !== 1)
-        throw new ConflictException('Report changed. Reload before signing');
-      await tx.systemSuitabilityReportDetails.update({
-        where: { reportId: id },
-        data: testing
-          ? { testedBy: name, testedByUserId: actor.id, testedDate: now }
-          : { reviewedBy: name, reviewedByUserId: actor.id, reviewedDate: now },
-      });
-      const reason = testing
-        ? 'Electronic signature: tested by'
-        : 'Electronic signature: reviewed by';
-      await tx.statusHistory.create({
-        data: {
-          reportId: id,
-          from,
-          to,
-          reason,
-          userId: actor.id,
-          role: actor.role,
-          ipAddress: actor.ipAddress,
-        },
-      });
-      const after = await tx.report.findUniqueOrThrow({
-        where: { id },
-        include: OWN_INCLUDE,
-      });
+      const signature = testing
+        ? { testedBy: name, testedDate: now, testedByUserId: actor.userId }
+        : {
+            reviewedBy: name,
+            reviewedDate: now,
+            reviewedByUserId: actor.userId,
+          };
+      let result;
+      if (kind === 'SYS') {
+        await tx.systemSuitabilityReportDetails.update({
+          where: { reportId: id },
+          data: signature,
+        });
+        const after = await tx.report.update({
+          where: { id },
+          data: { version: { increment: 1 }, updatedBy: actor.userId },
+          include: OWN_INCLUDE,
+        });
+        await syncSystemSuitabilityDashboard(tx, after);
+        result = ownDto(after);
+      } else {
+        const after = await tx.identificationReport.update({
+          where: { id },
+          data: {
+            ...signature,
+            version: { increment: 1 },
+            updatedBy: actor.userId,
+          },
+        });
+        result = identificationDto(after);
+      }
       await tx.auditTrail.create({
         data: {
-          action: 'SYSTEM_SUITABILITY_SIGNED',
-          details: reason,
-          entity: 'Report',
+          action:
+            kind === 'SYS'
+              ? 'SYSTEM_SUITABILITY_SIGNED'
+              : 'IDENTIFICATION_SIGNED',
+          entity: kind === 'SYS' ? 'Report' : 'IdentificationReport',
           entityId: id,
-          userId: actor.id,
+          userId: actor.userId,
           role: actor.role,
-          ipAddress: actor.ipAddress,
-          clientCode: after.clientCode,
-          formNumber: after.formNumber,
-          reportNumber: ownDto(after).reportNumber,
-          formType: after.formType,
-          changes: {
+          ipAddress: ip,
+          reportNumber: r.data.reportNumber,
+          details: reason,
+          changes: identificationJson({
+            kind,
             action,
-            from,
-            to,
             signerName: name,
             signedAt: now.toISOString(),
-            before: JSON.parse(JSON.stringify(ownDto(before))),
-            after: JSON.parse(JSON.stringify(ownDto(after))),
-          },
+            status: r.status,
+            priorVersion: version,
+            signedVersion: version + 1,
+            before: r.data,
+            after: signature,
+          }),
         },
       });
-      await syncSystemSuitabilityDashboard(tx, after);
-      return ownDto(after);
+      return result;
     });
+  }
+
+  private async labIdentity(
+    db: ClientReleaseDb,
+    actor: ClientReleaseActor,
+    roles: readonly UserRole[],
+  ) {
+    if (!actor?.userId || !roles.includes(actor.role))
+      throw new ForbiddenException('Laboratory role required');
+    const user = await db.user.findUnique({
+      where: { id: actor.userId },
+      select: { active: true, role: true },
+    });
+    if (!user?.active || user.role !== actor.role)
+      throw new ForbiddenException('Active role required');
+  }
+
+  async state(actor: ClientReleaseActor, rawKind: string, id: string) {
+    await this.labIdentity(this.prisma, actor, [
+      ...CLIENT_RELEASE_TEST_ROLES,
+      ...CLIENT_RELEASE_REVIEW_ROLES,
+    ]);
+    const kind = clientReleaseKindOf(rawKind);
+    const r = await loadClientReleaseReport(this.prisma, kind, id);
+    const release = await this.prisma.clientLabReportRelease.findUnique({
+      where: { kind_reportId: { kind, reportId: id } },
+    });
+    const evidence =
+      kind === 'ID'
+        ? await this.prisma.identificationAttachment.findMany({
+            where: { reportId: id, reportVersion: r.version },
+            select: {
+              id: true,
+              filename: true,
+              reportVersion: true,
+              createdAt: true,
+            },
+          })
+        : [];
+    let released = false;
+    if (release && r.clientCode) {
+      try {
+        await authorizeClientRelease(this.prisma, kind, id, r.clientCode);
+        released = true;
+      } catch (e) {
+        if (!(e instanceof NotFoundException)) throw e;
+      }
+    }
+    const reviewer = CLIENT_RELEASE_REVIEW_ROLES.includes(actor.role);
+    const tester = CLIENT_RELEASE_TEST_ROLES.includes(actor.role);
+    const canSubmit =
+      tester &&
+      r.testedSigned &&
+      !r.reviewedSigned &&
+      !labHasOpenCorrections(r.corrections) &&
+      r.complete &&
+      !r.lockedAt &&
+      ['DRAFT', 'UNDER_TESTING_REVIEW'].includes(r.status);
+    const adminReviewer = CLIENT_RELEASE_ADMIN_ROLES.includes(actor.role);
+    const canSubmitAdmin =
+      reviewer &&
+      r.testedSigned &&
+      !labHasOpenCorrections(r.corrections) &&
+      r.complete &&
+      !r.lockedAt &&
+      ['UNDER_QA_REVIEW', 'UNDER_QA_FINAL_REVIEW'].includes(r.status);
+    const canReview =
+      adminReviewer &&
+      r.testedSigned &&
+      r.reviewedSigned &&
+      r.testedByUserId !== r.reviewedByUserId &&
+      !labHasOpenCorrections(r.corrections) &&
+      r.complete &&
+      !r.lockedAt &&
+      r.status === 'UNDER_ADMIN_REVIEW';
+    const legacyPublish =
+      adminReviewer &&
+      !released &&
+      ['APPROVED', 'FINAL_APPROVED', 'LOCKED'].includes(r.status) &&
+      r.approved &&
+      r.testedSigned &&
+      r.reviewedSigned &&
+      r.testedByUserId !== r.reviewedByUserId;
+    return {
+      reportNumber: r.data.reportNumber,
+      corrections: r.corrections,
+      requestFields: labCorrectionFields(kind, r.data),
+      canRequest:
+        LAB_REQUEST_STATUSES.includes(r.status) &&
+        !labHasOpenCorrections(r.corrections),
+      canAccept:
+        reviewer &&
+        LAB_PENDING_STATUSES.includes(r.status) &&
+        labHasOpenCorrections(r.corrections),
+      canResolve:
+        tester &&
+        r.status === 'UNDER_TESTING_REVIEW' &&
+        !r.lockedAt &&
+        r.corrections.some(
+          (c) =>
+            c.status === 'OPEN' &&
+            c.acceptedVersion !== undefined &&
+            r.version > c.acceptedVersion,
+        ),
+      released,
+      hasRelease: !!release,
+      version: r.version,
+      status: r.status,
+      canSubmit,
+      canSubmitAdmin,
+      canReturn:
+        kind === 'ID' &&
+        reviewer &&
+        r.status === 'UNDER_QA_REVIEW' &&
+        !r.lockedAt,
+      eligible: canReview || legacyPublish,
+      canLock:
+        reviewer &&
+        released &&
+        ['APPROVED', 'FINAL_APPROVED'].includes(r.status),
+      canVoid: reviewer && r.status !== 'VOID',
+      evidence,
+      signedAttachmentId: release?.signedAttachmentId ?? null,
+    };
+  }
+
+  async release(
+    actor: ClientReleaseActor,
+    rawKind: string,
+    id: string,
+    body: {
+      action?: string;
+      expectedVersion?: number;
+      expectedStatus?: string;
+      reason?: string;
+      signedAttachmentId?: string;
+      verified?: boolean;
+      fieldKeys?: string[];
+      fieldMessages?: Record<string, string>;
+      correctionId?: string;
+      eSignPassword?: string;
+      confirmed?: boolean;
+    },
+    ip?: string,
+  ) {
+    const kind = clientReleaseKindOf(rawKind);
+    const action = body?.action;
+    if (
+      ![
+        'SUBMIT_QA',
+        'SUBMIT_ADMIN',
+        'RETURN_TESTING',
+        'REVIEW',
+        'APPROVE',
+        'LOCK',
+        'VOID',
+        'RAISE_CORRECTION',
+        'REQUEST_CHANGE',
+        'ACCEPT_REQUEST',
+        'REJECT_REQUEST',
+        'RESOLVE_CORRECTION',
+      ].includes(action || '') ||
+      !Number.isSafeInteger(body?.expectedVersion) ||
+      typeof body.expectedStatus !== 'string' ||
+      typeof body.reason !== 'string' ||
+      !body.reason.trim() ||
+      body.reason.length > 500
+    )
+      throw new BadRequestException(
+        'Action, current status, version and reason required',
+      );
+    return this.prisma.$transaction(async (tx) => {
+      const requesting =
+        action === 'RAISE_CORRECTION' || action === 'REQUEST_CHANGE';
+      if (
+        action === 'APPROVE' ||
+        (requesting && actor.role === UserRole.CLIENT)
+      )
+        await clientReleaseIdentity(tx, actor);
+      else
+        await this.labIdentity(
+          tx,
+          actor,
+          requesting
+            ? [...CLIENT_RELEASE_TEST_ROLES, ...CLIENT_RELEASE_REVIEW_ROLES]
+            : ['SUBMIT_QA', 'RESOLVE_CORRECTION'].includes(action || '')
+              ? CLIENT_RELEASE_TEST_ROLES
+              : action === 'REVIEW'
+                ? CLIENT_RELEASE_ADMIN_ROLES
+                : CLIENT_RELEASE_REVIEW_ROLES,
+        );
+      if (kind === 'SYS')
+        await tx.$queryRaw`SELECT "id" FROM "Report" WHERE "id"=${id} FOR UPDATE`;
+      else
+        await tx.$queryRaw`SELECT "id" FROM "IdentificationReport" WHERE "id"=${id} FOR UPDATE`;
+      const r = await loadClientReleaseReport(tx, kind, id);
+      if (
+        r.version !== body.expectedVersion ||
+        r.status !== body.expectedStatus
+      )
+        throw new ConflictException(
+          'Report changed. Reload before continuing.',
+        );
+      let to: ReportStatus = r.status;
+      let signedAttachmentId: string | null = null;
+      // In-flight reports signed under the previous QA-signing workflow must be
+      // signed again by Admin. Preserve the prior signature in the audit trail.
+      const resetPriorReview =
+        action === 'SUBMIT_ADMIN' &&
+        !!(r.data.reviewedBy || r.data.reviewedDate || r.reviewedByUserId);
+      const clearedReview = {
+        reviewedBy: null,
+        reviewedByUserId: null,
+        reviewedDate: null,
+      };
+      const now = new Date();
+      if (
+        requesting ||
+        action === 'ACCEPT_REQUEST' ||
+        action === 'REJECT_REQUEST' ||
+        action === 'RESOLVE_CORRECTION'
+      ) {
+        const corrections = [...r.corrections];
+        const beforeCorrections = [...corrections];
+        let next = r.status;
+        let bump = false;
+        if (requesting) {
+          if (
+            !LAB_REQUEST_STATUSES.includes(r.status) ||
+            labHasOpenCorrections(corrections)
+          )
+            throw new ConflictException(
+              'Report already has an open request or is not eligible',
+            );
+          if (actor.role === UserRole.CLIENT) {
+            if (
+              !['UNDER_CLIENT_REVIEW', 'APPROVED', 'FINAL_APPROVED'].includes(
+                r.status,
+              ) ||
+              !actor.clientCode
+            )
+              throw new ForbiddenException('Client review required');
+            await authorizeClientRelease(tx, kind, id, actor.clientCode);
+          }
+          const allowed = new Set(
+            labCorrectionFields(kind, r.data).map((f) => f.key),
+          );
+          const keys = body.fieldKeys;
+          if (
+            !Array.isArray(keys) ||
+            !keys.length ||
+            keys.length > 30 ||
+            keys.some((k) => typeof k !== 'string' || !allowed.has(k))
+          )
+            throw new BadRequestException('Select valid report fields');
+          const messages = body.fieldMessages;
+          if (
+            messages !== undefined &&
+            (!messages ||
+              typeof messages !== 'object' ||
+              Array.isArray(messages) ||
+              Object.keys(messages).some((k) => !keys.includes(k)) ||
+              keys.some(
+                (k) =>
+                  !Object.prototype.hasOwnProperty.call(messages, k) ||
+                  typeof messages[k] !== 'string' ||
+                  !messages[k].trim() ||
+                  messages[k].length > 500,
+              ))
+          )
+            throw new BadRequestException(
+              'Each selected field requires a valid correction message',
+            );
+          const requestId = randomUUID();
+          for (const fieldKey of new Set(keys))
+            corrections.push({
+              id: randomUUID(),
+              requestId,
+              fieldKey,
+              message: messages
+                ? messages[fieldKey].trim()
+                : body.reason!.trim(),
+              kind: action === 'RAISE_CORRECTION' ? 'CORRECTION' : 'CHANGE',
+              status: 'OPEN',
+              requestedByRole: actor.role,
+              requestedByUserId: actor.userId,
+              createdAt: now.toISOString(),
+              requestVersion: r.version,
+              previousStatus: r.status,
+            });
+          next =
+            action === 'RAISE_CORRECTION'
+              ? ReportStatus.CORRECTION_REQUESTED
+              : ReportStatus.CHANGE_REQUESTED;
+        } else if (action === 'ACCEPT_REQUEST') {
+          if (
+            !LAB_PENDING_STATUSES.includes(r.status) ||
+            !labHasOpenCorrections(corrections)
+          )
+            throw new ConflictException('No pending request');
+          for (let i = 0; i < corrections.length; i++)
+            if (corrections[i].status === 'OPEN')
+              corrections[i] = {
+                ...corrections[i],
+                acceptedVersion: r.version + 1,
+              };
+          next = ReportStatus.UNDER_TESTING_REVIEW;
+          bump = true;
+        } else if (action === 'REJECT_REQUEST') {
+          const pending = corrections.filter((c) => c.status === 'OPEN');
+          if (
+            !LAB_PENDING_STATUSES.includes(r.status) ||
+            !pending.length ||
+            !LAB_REQUEST_STATUSES.includes(pending[0].previousStatus) ||
+            pending.some((c) => c.previousStatus !== pending[0].previousStatus)
+          )
+            throw new ConflictException('No valid pending request');
+          next = pending[0].previousStatus;
+          for (let i = 0; i < corrections.length; i++)
+            if (corrections[i].status === 'OPEN')
+              corrections[i] = {
+                ...corrections[i],
+                status: 'RESOLVED',
+                resolutionNote: 'Request declined: ' + body.reason!.trim(),
+                resolvedByUserId: actor.userId,
+                resolvedAt: now.toISOString(),
+              };
+        } else {
+          if (r.status !== ReportStatus.UNDER_TESTING_REVIEW || r.lockedAt)
+            throw new ConflictException('Report must be returned to testing');
+          const index = corrections.findIndex(
+            (c) => c.id === body.correctionId && c.status === 'OPEN',
+          );
+          const item = corrections[index];
+          if (
+            !item ||
+            item.acceptedVersion === undefined ||
+            r.version <= item.acceptedVersion
+          )
+            throw new ConflictException(
+              'Save the corrected report before resolving this item',
+            );
+          corrections[index] = {
+            ...item,
+            status: 'RESOLVED',
+            resolutionNote: body.reason!.trim(),
+            resolvedByUserId: actor.userId,
+            resolvedAt: now.toISOString(),
+          };
+        }
+        const log = identificationJson(corrections);
+        const update = {
+          status: next,
+          updatedBy: actor.userId,
+          ...(bump ? { version: { increment: 1 }, lockedAt: null } : {}),
+        };
+        if (kind === 'SYS') {
+          await tx.systemSuitabilityReportDetails.update({
+            where: { reportId: id },
+            data: {
+              corrections: log,
+              ...(bump
+                ? {
+                    testedBy: null,
+                    testedByUserId: null,
+                    testedDate: null,
+                    reviewedBy: null,
+                    reviewedByUserId: null,
+                    reviewedDate: null,
+                  }
+                : {}),
+            },
+          });
+          const after = await tx.report.update({
+            where: { id },
+            data: update,
+            include: OWN_INCLUDE,
+          });
+          if (bump)
+            await tx.attachment.updateMany({
+              where: {
+                reportId: id,
+                visibility: { in: ['ALL', 'CLIENT_ONLY'] },
+              },
+              data: { visibility: 'LAB_ONLY' },
+            });
+          if (next !== r.status)
+            await tx.statusHistory.create({
+              data: {
+                reportId: id,
+                from: r.status,
+                to: next,
+                reason: body.reason!.trim(),
+                userId: actor.userId,
+                role: actor.role,
+                ipAddress: ip,
+              },
+            });
+          await syncSystemSuitabilityDashboard(tx, after);
+        } else
+          await tx.identificationReport.update({
+            where: { id },
+            data: {
+              ...update,
+              corrections: log,
+              ...(bump
+                ? {
+                    testedBy: null,
+                    testedByUserId: null,
+                    testedDate: null,
+                    reviewedBy: null,
+                    reviewedByUserId: null,
+                    reviewedDate: null,
+                  }
+                : {}),
+            },
+          });
+        await tx.auditTrail.create({
+          data: {
+            action: 'LAB_REPORT_' + action,
+            entity: kind === 'SYS' ? 'Report' : 'IdentificationReport',
+            entityId: id,
+            userId: actor.userId,
+            role: actor.role,
+            ipAddress: ip,
+            details: body.reason!.trim(),
+            reportNumber: r.data.reportNumber,
+            changes: identificationJson({
+              kind,
+              from: r.status,
+              to: next,
+              reportVersion: r.version,
+              before: beforeCorrections,
+              after: corrections,
+              signaturesInvalidated: bump,
+              priorReport: bump ? r.data : undefined,
+              clientAttachmentsHidden: bump && kind === 'SYS',
+            }),
+          },
+        });
+        return { status: next, version: r.version + (bump ? 1 : 0) };
+      }
+      if (
+        ['SUBMIT_QA', 'SUBMIT_ADMIN', 'REVIEW', 'APPROVE', 'LOCK'].includes(
+          action || '',
+        ) &&
+        labHasOpenCorrections(r.corrections)
+      )
+        throw new ConflictException('Resolve all requested corrections first');
+      if (
+        action === 'SUBMIT_QA' ||
+        action === 'SUBMIT_ADMIN' ||
+        action === 'REVIEW'
+      ) {
+        // A separate verified authorization moves the signed report to the next stage.
+        const password = body.eSignPassword;
+        if (
+          body.confirmed !== true ||
+          typeof password !== 'string' ||
+          !password ||
+          password.length > 1024
+        )
+          throw new BadRequestException(
+            'Electronic approval confirmation and password required',
+          );
+        await this.esign.verifyPassword(actor.userId, password);
+        if (!r.complete || !r.testedSigned)
+          throw new ConflictException(
+            'Tested By signature and completed fields required',
+          );
+        if (action === 'SUBMIT_QA') {
+          if (
+            !['DRAFT', 'UNDER_TESTING_REVIEW'].includes(r.status) ||
+            r.lockedAt ||
+            r.reviewedSigned
+          )
+            throw new ConflictException(
+              'Report is not awaiting testing approval',
+            );
+          to = ReportStatus.UNDER_QA_REVIEW;
+        } else if (action === 'SUBMIT_ADMIN') {
+          if (
+            !['UNDER_QA_REVIEW', 'UNDER_QA_FINAL_REVIEW'].includes(r.status) ||
+            r.lockedAt
+          )
+            throw new ConflictException('Report is not awaiting QA approval');
+          to = ReportStatus.UNDER_ADMIN_REVIEW;
+        } else {
+          const legacy =
+            ['APPROVED', 'FINAL_APPROVED', 'LOCKED'].includes(r.status) &&
+            r.approved;
+          if (
+            !r.clientCode ||
+            !r.reviewedSigned ||
+            r.testedByUserId === r.reviewedByUserId ||
+            !(legacy || (r.status === 'UNDER_ADMIN_REVIEW' && !r.lockedAt))
+          )
+            throw new ConflictException(
+              'Reviewed By signature and Admin approval required',
+            );
+          await clientReleaseSourceForm(tx, r.sourceId, r.clientCode);
+          if (!legacy) to = ReportStatus.UNDER_CLIENT_REVIEW;
+          if (legacy) {
+            const existing = await tx.clientLabReportRelease.findUnique({
+              where: { kind_reportId: { kind, reportId: id } },
+            });
+            if (existing && existing.reportVersion === r.version)
+              throw new ConflictException('Already released');
+          }
+          const data = {
+            clientCode: r.clientCode,
+            reportVersion: r.version,
+            signedAttachmentId: null,
+            releasedBy: actor.userId,
+            releasedAt: now,
+          };
+          await tx.clientLabReportRelease.upsert({
+            where: { kind_reportId: { kind, reportId: id } },
+            create: { kind, reportId: id, ...data },
+            update: data,
+          });
+        }
+      } else if (action === 'RETURN_TESTING') {
+        if (kind !== 'ID' || r.status !== 'UNDER_QA_REVIEW' || r.lockedAt)
+          throw new ConflictException(
+            'Only an ID report awaiting QA can be returned to testing',
+          );
+        to = ReportStatus.UNDER_TESTING_REVIEW;
+      } else if (action === 'APPROVE') {
+        if (r.status !== 'UNDER_CLIENT_REVIEW' || !actor.clientCode)
+          throw new ConflictException('Report is not awaiting client approval');
+        await authorizeClientRelease(tx, kind, id, actor.clientCode);
+        to = ReportStatus.APPROVED;
+      } else if (action === 'LOCK') {
+        if (!r.clientCode || !['APPROVED', 'FINAL_APPROVED'].includes(r.status))
+          throw new ConflictException(
+            'Only client-approved reports can be locked',
+          );
+        await authorizeClientRelease(tx, kind, id, r.clientCode);
+        to = ReportStatus.LOCKED;
+      } else if (action === 'VOID') {
+        if (r.status === 'VOID') throw new ConflictException('Already void');
+        to = ReportStatus.VOID;
+      }
+      if (to !== r.status) {
+        const data = {
+          status: to,
+          updatedBy: actor.userId,
+          ...(['UNDER_CLIENT_REVIEW', 'APPROVED', 'LOCKED', 'VOID'].includes(to)
+            ? { lockedAt: r.lockedAt ?? now }
+            : {}),
+        };
+        // Only invalidating a previous signature changes the content version here.
+        if (resetPriorReview && kind === 'SYS') {
+          await tx.systemSuitabilityReportDetails.update({
+            where: { reportId: id },
+            data: clearedReview,
+          });
+        }
+        if (kind === 'SYS') {
+          const after = await tx.report.update({
+            where: { id },
+            data: {
+              ...data,
+              ...(resetPriorReview ? { version: { increment: 1 } } : {}),
+            },
+            include: OWN_INCLUDE,
+          });
+          await tx.statusHistory.create({
+            data: {
+              reportId: id,
+              from: r.status,
+              to,
+              reason: body.reason!.trim(),
+              userId: actor.userId,
+              role: actor.role,
+              ipAddress: ip,
+            },
+          });
+          await syncSystemSuitabilityDashboard(tx, after);
+        } else
+          await tx.identificationReport.update({
+            where: { id },
+            data: {
+              ...data,
+              ...(resetPriorReview
+                ? { ...clearedReview, version: { increment: 1 } }
+                : {}),
+              ...(action === 'RETURN_TESTING'
+                ? {
+                    version: { increment: 1 },
+                    testedBy: null,
+                    testedByUserId: null,
+                    testedDate: null,
+                    reviewedBy: null,
+                    reviewedByUserId: null,
+                    reviewedDate: null,
+                  }
+                : {}),
+            },
+          });
+      }
+      await tx.auditTrail.create({
+        data: {
+          action: 'LAB_REPORT_' + action,
+          entity: kind === 'SYS' ? 'Report' : 'IdentificationReport',
+          entityId: id,
+          userId: actor.userId,
+          role: actor.role,
+          ipAddress: ip,
+          details: body.reason!.trim(),
+          reportNumber: r.data.reportNumber,
+          changes: identificationJson({
+            kind,
+            from: r.status,
+            to,
+            reportVersion: r.version,
+            signedAttachmentId,
+            verified: body.verified === true,
+            electronicApproval: [
+              'SUBMIT_QA',
+              'SUBMIT_ADMIN',
+              'REVIEW',
+            ].includes(action || ''),
+            previousReviewSignature: resetPriorReview
+              ? {
+                  name: r.data.reviewedBy,
+                  userId: r.reviewedByUserId,
+                  date: r.data.reviewedDate,
+                }
+              : undefined,
+            resultingVersion:
+              r.version +
+              (resetPriorReview || action === 'RETURN_TESTING' ? 1 : 0),
+          }),
+        },
+      });
+      return {
+        status: to,
+        version:
+          r.version + (resetPriorReview || action === 'RETURN_TESTING' ? 1 : 0),
+      };
+    });
+  }
+  async revoke(
+    actor: ClientReleaseActor,
+    rawKind: string,
+    id: string,
+    body: { reason?: string },
+    ip?: string,
+  ) {
+    await clientReleaseIdentity(this.prisma, actor, true);
+    throw new BadRequestException(
+      'Use the controlled VOID status action instead of revoking client visibility.',
+    );
+  }
+  async read(actor: ClientReleaseActor, rawKind: string, id: string) {
+    const u = await clientReleaseIdentity(this.prisma, actor);
+    const kind = clientReleaseKindOf(rawKind);
+    const { r, source, evidence, release } = await authorizeClientRelease(
+      this.prisma,
+      kind,
+      id,
+      u.clientCode!,
+    );
+    const attachments =
+      r.status === 'VOID' || LAB_PENDING_STATUSES.includes(r.status)
+        ? []
+        : kind === 'SYS'
+          ? await this.prisma.attachment.findMany({
+              where: {
+                reportId: id,
+                deletedAt: null,
+                visibility: { in: ['ALL', 'CLIENT_ONLY'] },
+              },
+              select: { id: true, filename: true, createdAt: true },
+            })
+          : evidence
+            ? [
+                {
+                  id: evidence.id,
+                  filename: evidence.filename,
+                  createdAt: evidence.createdAt,
+                },
+              ]
+            : [];
+    return {
+      report:
+        kind === 'ID' &&
+        (evidence ||
+          r.status === 'VOID' ||
+          LAB_PENDING_STATUSES.includes(r.status))
+          ? {
+              id: r.id,
+              reportNumber: r.data.reportNumber,
+              status: r.status,
+              version: r.version,
+            }
+          : { ...r.data, corrections: labClientCorrections(r.corrections) },
+      correctionReport:
+        kind === 'ID' &&
+        ['UNDER_CLIENT_REVIEW', 'APPROVED', 'FINAL_APPROVED'].includes(
+          r.status,
+        ) &&
+        !labHasOpenCorrections(r.corrections)
+          ? { ...r.data, corrections: labClientCorrections(r.corrections) }
+          : undefined,
+      source,
+      attachments,
+      releasedAt: release.releasedAt,
+      signedAttachmentId:
+        r.status === 'VOID' || LAB_PENDING_STATUSES.includes(r.status)
+          ? null
+          : (evidence?.id ?? null),
+      corrections: labClientCorrections(r.corrections),
+      requestFields: labCorrectionFields(kind, r.data),
+      canRequest:
+        ['UNDER_CLIENT_REVIEW', 'APPROVED', 'FINAL_APPROVED'].includes(
+          r.status,
+        ) && !labHasOpenCorrections(r.corrections),
+    };
+  }
+  async file(
+    actor: ClientReleaseActor,
+    rawKind: string,
+    id: string,
+    attId: string,
+  ) {
+    const u = await clientReleaseIdentity(this.prisma, actor);
+    const kind = clientReleaseKindOf(rawKind);
+    const { r, evidence } = await authorizeClientRelease(
+      this.prisma,
+      kind,
+      id,
+      u.clientCode!,
+    );
+    if (r.status === 'VOID' || LAB_PENDING_STATUSES.includes(r.status))
+      throw new ForbiddenException(
+        'Void or disputed report files cannot be downloaded',
+      );
+    const a =
+      kind === 'SYS'
+        ? await this.prisma.attachment.findFirst({
+            where: {
+              id: attId,
+              reportId: id,
+              deletedAt: null,
+              visibility: { in: ['ALL', 'CLIENT_ONLY'] },
+            },
+            select: { filename: true, storageKey: true },
+          })
+        : evidence?.id === attId
+          ? evidence
+          : null;
+    if (!a) throw new NotFoundException('Attachment not found');
+    await this.storage.stat(a.storageKey);
+    const ext = path.extname(a.filename).toLowerCase();
+    return {
+      filename: a.filename,
+      mime:
+        ext === '.pdf'
+          ? 'application/pdf'
+          : ext === '.png'
+            ? 'image/png'
+            : ['.jpg', '.jpeg'].includes(ext)
+              ? 'image/jpeg'
+              : 'application/octet-stream',
+      stream: await this.storage.createReadStream(a.storageKey),
+    };
   }
 }

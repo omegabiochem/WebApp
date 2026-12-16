@@ -1,3 +1,4 @@
+import { ClientReleasedLabReport } from "../LabReports/SystemSuitability60ReportFormView";
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import MicroMixReportFormView from "../Reports/MicroMixReportFormView";
@@ -66,6 +67,7 @@ type Report = {
   id: string;
   client: string;
   formType: string;
+  sourceType?: string | null;
   dateSent: string | null;
   status: ReportStatus | ChemistryReportStatus | ApeReportStatus | string; // Some backends may still send raw string
   formNumber: string;
@@ -767,15 +769,64 @@ function SpinnerDark({ className = "" }: { className?: string }) {
   );
 }
 
+const CLIENT_FORM_FILTERS = [
+  "ALL",
+  "MICRO",
+  "MICROWATER",
+  "STERILITY",
+  "APE",
+  "SYS",
+  "ID",
+  "CHEMISTRY",
+  "COA",
+] as const;
+type ClientFormFilter = (typeof CLIENT_FORM_FILTERS)[number];
+
+function normalizeClientFormFilter(value: unknown): ClientFormFilter {
+  const filter = String(value ?? "ALL")
+    .trim()
+    .toUpperCase();
+  if (filter === "MICRO_WATER") return "MICROWATER";
+  if (filter === "SYSTEM_SUITABILITY") return "SYS";
+  if (filter === "ID_REPORT") return "ID";
+  return CLIENT_FORM_FILTERS.find((item) => item === filter) ?? "ALL";
+}
+
+// Defense in depth: do not render internal or unsupported report families.
+// Authorization is enforced by the backend; this is only a UI safeguard.
+function isReleasedLabReport(report: Report): boolean {
+  return (
+    report.sourceType === "CLIENT_LAB_RELEASE" &&
+    ["SYSTEM_SUITABILITY", "ID_REPORT"].includes(report.formType) &&
+    [
+      "UNDER_CLIENT_REVIEW",
+      "APPROVED",
+      "VOID",
+      "LOCKED",
+      "CORRECTION_REQUESTED",
+      "CHANGE_REQUESTED",
+    ].includes(report.status)
+  );
+}
+
+function isClientDashboardReport(report: Report): boolean {
+  if (isReleasedLabReport(report)) return true;
+  const sourceType = report.sourceType;
+  if (
+    ["MICRO_MIX", "MICRO_MIX_WATER", "STERILITY", "APE"].includes(
+      report.formType,
+    )
+  ) {
+    return !sourceType || sourceType === "MICRO_REPORT";
+  }
+  if (["CHEMISTRY_MIX", "COA"].includes(report.formType)) {
+    return !sourceType || sourceType === "CHEMISTRY_REPORT";
+  }
+  return false;
+}
+
 const DEFAULT_CLIENT_FILTERS = {
-  formFilter: "ALL" as
-    | "ALL"
-    | "MICRO"
-    | "MICROWATER"
-    | "STERILITY"
-    | "APE"
-    | "CHEMISTRY"
-    | "COA",
+  formFilter: "ALL" as ClientFormFilter,
   statusFilter: "ALL" as DashboardStatus,
   searchClient: "",
   searchReport: "",
@@ -937,9 +988,7 @@ export default function ClientDashboard() {
 
       if (hasUrlFilters) {
         return {
-          formFilter:
-            (spForm as typeof DEFAULT_CLIENT_FILTERS.formFilter) ||
-            DEFAULT_CLIENT_FILTERS.formFilter,
+          formFilter: normalizeClientFormFilter(spForm),
           statusFilter:
             (spStatus as DashboardStatus) ||
             DEFAULT_CLIENT_FILTERS.statusFilter,
@@ -977,9 +1026,11 @@ export default function ClientDashboard() {
       if (storageKey) {
         const raw = localStorage.getItem(storageKey);
         if (raw) {
+          const saved = JSON.parse(raw);
           return {
             ...DEFAULT_CLIENT_FILTERS,
-            ...JSON.parse(raw),
+            ...saved,
+            formFilter: normalizeClientFormFilter(saved?.formFilter),
           };
         }
       }
@@ -1011,9 +1062,9 @@ export default function ClientDashboard() {
   const [page, setPage] = useState(initialFilters.page);
   const [perPage, setPerPage] = useState(initialFilters.perPage);
 
-  const [formFilter, setFormFilter] = useState<
-    "ALL" | "MICRO" | "MICROWATER" | "STERILITY" | "APE" | "CHEMISTRY" | "COA"
-  >(initialFilters.formFilter);
+  const [formFilter, setFormFilter] = useState<ClientFormFilter>(
+    initialFilters.formFilter,
+  );
 
   const [statusFilter, setStatusFilter] = useState<DashboardStatus>(
     initialFilters.statusFilter,
@@ -1081,6 +1132,11 @@ export default function ClientDashboard() {
     dbReportTo,
   ] = debouncedFilters;
 
+  const [releasedLab, setReleasedLab] = useState<Report | null>(null);
+  const [releasedMode, setReleasedMode] = useState<"VIEW" | "UPDATE">("VIEW");
+  const [releasedCorrection, setReleasedCorrection] = useState<
+    "RAISE_CORRECTION" | "REQUEST_CHANGE" | undefined
+  >(undefined);
   const [selectedReport, setSelectedReport] = useState<Report | null>(null);
   const [selectedViewPane, setSelectedViewPane] = useState<ViewPane>("REPORT");
   const [selectedModalMode, setSelectedModalMode] = useState<"VIEW" | "UPDATE">(
@@ -1135,7 +1191,7 @@ export default function ClientDashboard() {
        */
       setReports((prev) =>
         prev.map((report) =>
-          report.id === id
+          report.id === id && !isReleasedLabReport(report)
             ? {
                 ...report,
                 status,
@@ -1246,14 +1302,32 @@ export default function ClientDashboard() {
     reportType: ApeReportTab;
   } | null>(null);
 
-  const statusOptions =
-    formFilter === "APE"
-      ? CLIENT_APE_STATUSES
-      : formFilter === "CHEMISTRY" || formFilter === "COA"
-        ? CLIENT_CHEM_STATUSES
-        : formFilter === "STERILITY"
+  const statusOptions: DashboardStatus[] =
+    formFilter === "SYS" || formFilter === "ID"
+      ? [
+          "ALL",
+          "UNDER_CLIENT_REVIEW",
+          "APPROVED",
+          "VOID",
+          "LOCKED",
+          "CORRECTION_REQUESTED",
+          "CHANGE_REQUESTED",
+        ]
+      : formFilter === "ALL"
+        ? Array.from(
+            new Set<DashboardStatus>([
+              ...CLIENT_MICRO_STATUSES,
+              "UNDER_CLIENT_REVIEW",
+              "APPROVED",
+            ]),
+          )
+        : formFilter === "APE"
           ? CLIENT_APE_STATUSES
-          : CLIENT_MICRO_STATUSES;
+          : formFilter === "CHEMISTRY" || formFilter === "COA"
+            ? CLIENT_CHEM_STATUSES
+            : formFilter === "STERILITY"
+              ? CLIENT_APE_STATUSES
+              : CLIENT_MICRO_STATUSES;
 
   // // status filter now uses combined type
   // const [statusFilter, setStatusFilter] = useState<DashboardStatus>("ALL");
@@ -1605,7 +1679,9 @@ export default function ClientDashboard() {
 
     return {
       ...result,
-      rows: await enrichJJLCreatedByNames(result.rows),
+      rows: await enrichJJLCreatedByNames(
+        result.rows.filter(isClientDashboardReport),
+      ),
     };
   };
 
@@ -2072,6 +2148,13 @@ export default function ClientDashboard() {
   const isRowSelected = (id: string) => selectedIds.includes(id);
 
   const toggleRow = (report: Report) => {
+    if (
+      isReleasedLabReport(report) &&
+      !["UNDER_CLIENT_REVIEW", "APPROVED", "FINAL_APPROVED"].includes(
+        String(report.status),
+      )
+    )
+      return;
     setSelectedIds((prev) => {
       const alreadySelected = prev.includes(report.id);
 
@@ -2094,19 +2177,27 @@ export default function ClientDashboard() {
     });
   };
 
+  const selectablePageRows = pageRows.filter(
+    (r) =>
+      !isReleasedLabReport(r) ||
+      ["UNDER_CLIENT_REVIEW", "APPROVED", "FINAL_APPROVED"].includes(
+        String(r.status),
+      ),
+  );
   const allOnPageSelected =
-    pageRows.length > 0 && pageRows.every((r) => selectedIds.includes(r.id));
+    selectablePageRows.length > 0 &&
+    selectablePageRows.every((r) => selectedIds.includes(r.id));
 
   const toggleSelectPage = () => {
     if (allOnPageSelected) {
       setSelectedIds((prev) =>
-        prev.filter((id) => !pageRows.some((r) => r.id === id)),
+        prev.filter((id) => !selectablePageRows.some((r) => r.id === id)),
       );
 
       setSelectedReportsById((old) => {
         const next = { ...old };
 
-        pageRows.forEach((r) => {
+        selectablePageRows.forEach((r) => {
           delete next[r.id];
         });
 
@@ -2115,14 +2206,14 @@ export default function ClientDashboard() {
     } else {
       setSelectedIds((prev) => {
         const set = new Set(prev);
-        pageRows.forEach((r) => set.add(r.id));
+        selectablePageRows.forEach((r) => set.add(r.id));
         return Array.from(set);
       });
 
       setSelectedReportsById((old) => {
         const next = { ...old };
 
-        pageRows.forEach((r) => {
+        selectablePageRows.forEach((r) => {
           next[r.id] = r;
         });
 
@@ -2148,7 +2239,7 @@ export default function ClientDashboard() {
   }, [reports, selectedIds]);
 
   const handlePrintSelected = () => {
-    if (printingBulk) return; // 🚫 prevent double
+    if (printingBulk || selectedLabReports.length) return; // SYS/ID use their dedicated viewer
     if (!selectedIds.length) return;
 
     // ✅ AUDIT: bulk print
@@ -2173,8 +2264,16 @@ export default function ClientDashboard() {
 
   const selectedReportObjects = selectedIds
     .map((id) => selectedReportsById[id] || reports.find((r) => r.id === id))
-    .filter(Boolean) as Report[];
-  const selectedBulkReports = selectedReportObjects;
+    .filter(
+      (r): r is Report =>
+        !!r && isClientDashboardReport(r) && !isReleasedLabReport(r),
+    );
+  const selectedLabReports = selectedIds
+    .map((id) => selectedReportsById[id] || reports.find((r) => r.id === id))
+    .filter((r): r is Report => !!r && isReleasedLabReport(r));
+  const selectedBulkReports = selectedLabReports.length
+    ? []
+    : selectedReportObjects;
 
   const selectedSameGroupAndStatus = useMemo(() => {
     if (!selectedBulkReports.length) return false;
@@ -2244,7 +2343,12 @@ export default function ClientDashboard() {
     Object.values(selectedReportsById).forEach((r) => map.set(r.id, r));
     reports.forEach((r) => map.set(r.id, r));
 
-    return workspaceIds.map((id) => map.get(id)).filter(Boolean) as Report[];
+    return workspaceIds
+      .map((id) => map.get(id))
+      .filter(
+        (r): r is Report =>
+          !!r && isClientDashboardReport(r) && !isReleasedLabReport(r),
+      );
   }, [workspaceIds, reports, selectedReportsById]);
 
   useEffect(() => {
@@ -2309,6 +2413,10 @@ export default function ClientDashboard() {
 
   function niceFormFilter(ft: string) {
     switch (ft) {
+      case "SYS":
+        return "SYS";
+      case "ID":
+        return "ID";
       case "MICRO":
         return "Micro";
       case "MICROWATER":
@@ -2478,13 +2586,29 @@ export default function ClientDashboard() {
 
   useEffect(() => {
     const allowed =
-      formFilter === "APE"
-        ? CLIENT_APE_STATUSES.map(String)
-        : formFilter === "CHEMISTRY" || formFilter === "COA"
-          ? CLIENT_CHEM_STATUSES.map(String)
-          : formFilter === "STERILITY"
+      formFilter === "SYS" || formFilter === "ID"
+        ? [
+            "ALL",
+            "UNDER_CLIENT_REVIEW",
+            "APPROVED",
+            "VOID",
+            "LOCKED",
+            "CORRECTION_REQUESTED",
+            "CHANGE_REQUESTED",
+          ]
+        : formFilter === "ALL"
+          ? [
+              ...CLIENT_MICRO_STATUSES.map(String),
+              "UNDER_CLIENT_REVIEW",
+              "APPROVED",
+            ]
+          : formFilter === "APE"
             ? CLIENT_APE_STATUSES.map(String)
-            : CLIENT_MICRO_STATUSES.map(String);
+            : formFilter === "CHEMISTRY" || formFilter === "COA"
+              ? CLIENT_CHEM_STATUSES.map(String)
+              : formFilter === "STERILITY"
+                ? CLIENT_APE_STATUSES.map(String)
+                : CLIENT_MICRO_STATUSES.map(String);
 
     if (statusFilter !== "ALL" && !allowed.includes(String(statusFilter))) {
       setStatusFilter("ALL");
@@ -2493,6 +2617,10 @@ export default function ClientDashboard() {
 
   function niceFormType(ft?: string) {
     switch (ft) {
+      case "SYSTEM_SUITABILITY":
+        return "SYS";
+      case "ID_REPORT":
+        return "ID";
       case "MICRO_MIX":
         return "MICRO";
       case "MICRO_MIX_WATER":
@@ -2650,7 +2778,9 @@ export default function ClientDashboard() {
       case "client":
         return r.client || "-";
       case "formType":
-        return niceFormType(r.formType);
+        return isReleasedLabReport(r) && r.formType === "SYSTEM_SUITABILITY"
+          ? `SYS · ${r.typeOfTest || ""}`
+          : niceFormType(r.formType);
       case "dateSent":
         return formatDate(r.dateSent);
 
@@ -3371,9 +3501,9 @@ export default function ClientDashboard() {
     setRefreshKey((x) => x + 1);
   };
 
-  const voidableSelected = selectedReportObjects.filter(
-    (r) => String(r.status) !== "VOID",
-  );
+  const voidableSelected = (
+    selectedLabReports.length ? [] : selectedReportObjects
+  ).filter((r) => String(r.status) !== "VOID");
 
   const voidableCount = voidableSelected.length;
   const allSelectedAreVoid =
@@ -3500,6 +3630,12 @@ export default function ClientDashboard() {
   }
 
   function openViewTarget(clicked: Report) {
+    if (isReleasedLabReport(clicked)) {
+      setReleasedMode("VIEW");
+      setReleasedCorrection(undefined);
+      setReleasedLab(clicked);
+      return;
+    }
     const targets = getTargetsForAction(clicked);
 
     if (targets.length <= 1) {
@@ -3620,6 +3756,23 @@ export default function ClientDashboard() {
   }
 
   function openSelectedForCorrection(kinds: CorrectionLaunchKind[]) {
+    if (selectedLabReports.length) {
+      if (selectedIds.length !== 1) {
+        toast.error("Select one SYS or ID report for correction.");
+        return;
+      }
+      const r = selectedLabReports[0];
+      if (
+        !["UNDER_CLIENT_REVIEW", "APPROVED", "FINAL_APPROVED"].includes(
+          String(r.status),
+        )
+      )
+        return;
+      setReleasedMode("UPDATE");
+      setReleasedCorrection(kinds[0]);
+      setReleasedLab(r);
+      return;
+    }
     const selected = selectedReportObjects;
 
     const hasBlockedStatus = selected.some((r) =>
@@ -3723,9 +3876,14 @@ export default function ClientDashboard() {
     ].includes(String(status));
   }
 
-  const selectedHasCorrectionLockedStatus = selectedReportObjects.some((r) =>
-    isCorrectionFlowStatus(String(r.status)),
-  );
+  const selectedHasCorrectionLockedStatus = selectedLabReports.length
+    ? selectedIds.length !== 1 ||
+      !["UNDER_CLIENT_REVIEW", "APPROVED", "FINAL_APPROVED"].includes(
+        String(selectedLabReports[0].status),
+      )
+    : selectedReportObjects.some((r) =>
+        isCorrectionFlowStatus(String(r.status)),
+      );
 
   function toDateOnlyLocal(d: Date) {
     const y = d.getFullYear();
@@ -3902,9 +4060,8 @@ export default function ClientDashboard() {
           document.body,
         )}
       {/* Header */}
-      {/* Header */}
-      <div className="mb-2 flex items-center justify-between gap-4">
-        <div>
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0 flex-[1_0_240px] max-w-full">
           <h1 className="text-2xl font-bold tracking-tight">
             {user?.role === "CLIENT" && user?.clientCode?.trim()
               ? `${user.clientCode.trim().toUpperCase()} Dashboard`
@@ -3915,7 +4072,7 @@ export default function ClientDashboard() {
             View and manage your lab reports
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 whitespace-nowrap lg:flex-nowrap">
           {ENABLE_BULK_STATUS && (
             <div className="relative">
               <button
@@ -3931,7 +4088,7 @@ export default function ClientDashboard() {
                   setBulkMenuOpen((o) => !o);
                 }}
                 className={classNames(
-                  "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm transition",
+                  "inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium shadow-sm transition",
                   selectedIds.length && selectedSameGroupAndStatus
                     ? "bg-emerald-600 text-white hover:bg-emerald-700"
                     : "bg-slate-200 text-slate-500 cursor-not-allowed",
@@ -4004,7 +4161,7 @@ export default function ClientDashboard() {
                 selectedHasCorrectionLockedStatus
               }
               className={classNames(
-                "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
+                "inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
                 selectedIds.length && !selectedHasCorrectionLockedStatus
                   ? "bg-amber-600 text-white hover:bg-amber-700"
                   : "bg-slate-200 text-slate-500",
@@ -4030,7 +4187,7 @@ export default function ClientDashboard() {
             }}
             disabled={!voidableCount || printingBulk}
             className={classNames(
-              "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
+              "inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
               voidableCount
                 ? "bg-rose-600 text-white hover:bg-rose-700"
                 : "bg-slate-200 text-slate-500", // ✅ not red anymore
@@ -4046,9 +4203,13 @@ export default function ClientDashboard() {
           <button
             type="button"
             onClick={handlePrintSelected}
-            disabled={!selectedIds.length || printingBulk}
+            disabled={
+              !selectedIds.length ||
+              printingBulk ||
+              selectedLabReports.length > 0
+            }
             className={classNames(
-              "inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
+              "inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium shadow-sm disabled:opacity-60 disabled:cursor-not-allowed",
               selectedIds.length
                 ? "bg-indigo-600 text-white hover:bg-indigo-700"
                 : "bg-slate-200 text-slate-500",
@@ -4073,7 +4234,7 @@ export default function ClientDashboard() {
               setRefreshKey((x) => x + 1);
             }}
             disabled={refreshing}
-            className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm font-medium shadow-sm hover:bg-slate-50 disabled:opacity-60"
+            className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3 py-2 text-sm font-medium shadow-sm hover:bg-slate-50 disabled:opacity-60"
           >
             {refreshing ? <SpinnerDark /> : "↻"}
             {refreshing ? "Refreshing..." : "Refresh"}
@@ -4083,18 +4244,8 @@ export default function ClientDashboard() {
 
       {/* Form type tabs */}
       <div className="mb-4 border-b border-slate-200">
-        <nav className="-mb-px flex gap-6 text-sm">
-          {(
-            [
-              "ALL",
-              "MICRO",
-              "MICROWATER",
-              "STERILITY",
-              "APE",
-              "CHEMISTRY",
-              "COA",
-            ] as const
-          ).map((ft) => {
+        <nav className="-mb-px flex gap-6 overflow-x-auto whitespace-nowrap text-sm">
+          {CLIENT_FORM_FILTERS.map((ft) => {
             const isActive = formFilter === ft;
             return (
               <button
@@ -4102,7 +4253,7 @@ export default function ClientDashboard() {
                 type="button"
                 onClick={() => setFormFilter(ft)}
                 className={classNames(
-                  "pb-2 border-b-2 text-sm font-medium",
+                  "shrink-0 pb-2 border-b-2 text-sm font-medium",
                   isActive
                     ? "border-blue-600 text-blue-600"
                     : "border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300",
@@ -4120,7 +4271,9 @@ export default function ClientDashboard() {
                           ? "Coa"
                           : ft === "APE"
                             ? "APE"
-                            : "Chemistry"}
+                            : ft === "SYS" || ft === "ID"
+                              ? ft
+                              : "Chemistry"}
               </button>
             );
           })}
@@ -4633,6 +4786,19 @@ export default function ClientDashboard() {
                           <input
                             type="checkbox"
                             checked={isRowSelected(r.id)}
+                            disabled={
+                              isReleasedLabReport(r) &&
+                              ![
+                                "UNDER_CLIENT_REVIEW",
+                                "APPROVED",
+                                "FINAL_APPROVED",
+                              ].includes(String(r.status))
+                            }
+                            title={
+                              isReleasedLabReport(r)
+                                ? "Select for Corrections; use View to print"
+                                : undefined
+                            }
                             onChange={() => toggleRow(r)}
                           />
                         </td>
@@ -4641,6 +4807,11 @@ export default function ClientDashboard() {
                             {k === "formNumber" ? (
                               <span className="font-medium">
                                 {getCellValue(r, k)}
+                                {isReleasedLabReport(r) && (
+                                  <span className="block text-xs font-normal text-slate-600">
+                                    {r.reportNumber}
+                                  </span>
+                                )}
                               </span>
                             ) : k === "actives" ? (
                               <ActivesCell report={r} />
@@ -4709,6 +4880,20 @@ export default function ClientDashboard() {
                             >
                               View
                             </button>
+                            {isReleasedLabReport(r) &&
+                              r.status === "UNDER_CLIENT_REVIEW" && (
+                                <button
+                                  type="button"
+                                  className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
+                                  onClick={() => {
+                                    setReleasedMode("UPDATE");
+                                    setReleasedCorrection(undefined);
+                                    setReleasedLab(r);
+                                  }}
+                                >
+                                  Update
+                                </button>
+                              )}
                             {isMicro && canUpdateThisReport(r, user) && (
                               <button
                                 disabled={updatingId === r.id}
@@ -5536,6 +5721,18 @@ export default function ClientDashboard() {
           </div>,
           document.body,
         )}
+      {releasedLab && (
+        <ClientReleasedLabReport
+          kind={releasedLab.formType === "SYSTEM_SUITABILITY" ? "SYS" : "ID"}
+          id={releasedLab.id}
+          mode={releasedMode}
+          initialCorrectionKind={releasedCorrection}
+          onClose={() => {
+            setReleasedLab(null);
+            setRefreshKey((x) => x + 1);
+          }}
+        />
+      )}
       <ReportWorkspaceModal
         open={workspaceOpen}
         reports={workspaceReports}
