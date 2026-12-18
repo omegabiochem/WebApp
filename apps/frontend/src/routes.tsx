@@ -40,6 +40,8 @@ import SupportHelpPage from "./pages/Support/supportHelpPage";
 import PublicSupport from "./pages/Support/PublicSupport";
 import SupportTicketsPage from "./pages/Support/SupportTicketsPage";
 import SterilityReportForm from "./pages/Reports/SterilityReportForm";
+import EnvironmentalReportForm from "./pages/Reports/EnvironmentalReportForm";
+import EnvironmentalReportFormWrapper from "./pages/Reports/EnvironmentalReportFormWrapper";
 import TemplatePage from "./pages/Templates/TemplatesPage";
 import TemplatesDropdown from "./pages/Templates/TemplatesDropdown";
 import COAReportForm from "./pages/Reports/COAReportForm";
@@ -284,6 +286,36 @@ export const router = createBrowserRouter([
           <RequireAuth>
             <RequireRole roles={["CLIENT", "ADMIN", "SYSTEMADMIN"]}>
               <MicroMixWaterReportForm />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/environmental/new",
+        element: (
+          <RequireAuth>
+            <RequireRole roles={["CLIENT", "ADMIN", "SYSTEMADMIN"]}>
+              <EnvironmentalReportForm />
+            </RequireRole>
+          </RequireAuth>
+        ),
+      },
+      {
+        path: "reports/environmental/:id",
+        element: (
+          <RequireAuth>
+            <RequireRole
+              roles={[
+                "CLIENT",
+                "MICRO",
+                "MC",
+                "QA",
+                "FRONTDESK",
+                "ADMIN",
+                "SYSTEMADMIN",
+              ]}
+            >
+              <EnvironmentalReportFormWrapper />
             </RequireRole>
           </RequireAuth>
         ),

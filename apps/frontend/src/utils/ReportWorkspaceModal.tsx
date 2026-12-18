@@ -1,3 +1,5 @@
+import EnvironmentalReportForm from "../pages/Reports/EnvironmentalReportForm";
+
 import { createPortal } from "react-dom";
 import MicroMixReportFormView from "../pages/Reports/MicroMixReportFormView";
 import MicroMixWaterReportFormView from "../pages/Reports/MicroMixWaterReportFormView";
@@ -19,6 +21,7 @@ import { api } from "../lib/api";
 import { SystemSuitabilityWorkspaceReport } from "../pages/LabReports/SystemSuitability60ReportFormView";
 
 import { IdentificationWorkspaceReport } from "../pages/LabReports/IdentificationReportFormView";
+import EnvironmentalReportFormView from "../pages/Reports/EnviromentalReportFormView";
 
 type WorkspaceMode = "VIEW" | "UPDATE";
 type WorkspaceLayout = "VERTICAL" | "HORIZONTAL";
@@ -611,6 +614,7 @@ export default function ReportWorkspaceModal({
       return selectedPane;
     }
 
+    if (r.formType === "ENVIRONMENTAL") return "FORM";
     if (initialPane) {
       return initialPane;
     }
@@ -883,7 +887,8 @@ export default function ReportWorkspaceModal({
                 </div>
 
                 {/* Shared Form / Report / Attachments switcher */}
-                {(r.formType === "APE" ||
+                {((r.formType === "ENVIRONMENTAL" && mode === "VIEW") ||
+                  r.formType === "APE" ||
                   r.formType === "SYSTEM_SUITABILITY" ||
                   r.formType === "ID_REPORT") &&
                   renderMainTabs(r)}
@@ -918,6 +923,27 @@ export default function ReportWorkspaceModal({
                       changeSysFlag(sysBusy.current, r.id, busy)
                     }
                   />
+                ) : r.formType === "ENVIRONMENTAL" ? (
+                  mode === "VIEW" ? (
+                    <EnvironmentalReportFormView
+                      report={r}
+                      pane={getPane(r)}
+                      showSwitcher={false}
+                    />
+                  ) : (
+                    <EnvironmentalReportForm
+                      report={r}
+                      embedded
+                      pageMode="UPDATE"
+                      correctionLaunch={shouldLaunchCorrectionInUpdate}
+                      correctionKinds={correctionKinds}
+                      isWorkspaceActive={activeId === r.id || isSingleReport}
+                      onSaved={(updated) => handleReportChanged(r, updated)}
+                      onStatusChanged={(updated) =>
+                        handleReportChanged(r, updated)
+                      }
+                    />
+                  )
                 ) : mode === "VIEW" ? (
                   <>
                     {r.formType === "MICRO_MIX" && (

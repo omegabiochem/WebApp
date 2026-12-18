@@ -11,24 +11,22 @@ type TemplateRow = {
     | "MICRO_MIX_WATER"
     | "STERILITY"
     | "APE"
+    | "ENVIRONMENTAL"
     | "CHEMISTRY_MIX"
     | "COA";
   version?: number;
   updatedAt?: string;
   createdAt?: string;
 };
-
 type CreateFromTemplateResponse =
   | { route: string }
   | { id: string; kind?: string; route?: string };
-
 function fmtDate(x?: string) {
   if (!x) return "";
   const d = new Date(x);
   if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleDateString();
 }
-
 function emojiFor(formType: TemplateRow["formType"]) {
   switch (formType) {
     case "MICRO_MIX":
@@ -39,6 +37,8 @@ function emojiFor(formType: TemplateRow["formType"]) {
       return "🧪";
     case "APE":
       return "🧬";
+    case "ENVIRONMENTAL":
+      return "🌿";
     case "CHEMISTRY_MIX":
       return "🧴";
     case "COA":
@@ -47,7 +47,6 @@ function emojiFor(formType: TemplateRow["formType"]) {
       return "📄";
   }
 }
-
 function labelFor(formType: TemplateRow["formType"]) {
   switch (formType) {
     case "MICRO_MIX":
@@ -58,6 +57,8 @@ function labelFor(formType: TemplateRow["formType"]) {
       return "Sterility";
     case "APE":
       return "APE";
+    case "ENVIRONMENTAL":
+      return "Environmental";
     case "CHEMISTRY_MIX":
       return "Chemistry";
     case "COA":
@@ -66,7 +67,6 @@ function labelFor(formType: TemplateRow["formType"]) {
       return formType;
   }
 }
-
 function TemplateRowItem({
   t,
   onCreate,
@@ -85,14 +85,12 @@ function TemplateRowItem({
       className="group flex w-full items-center gap-2 rounded-xl px-2 py-2 text-left text-slate-800 hover:bg-slate-50/80"
       title="Create a new submission from this template"
     >
-      {/* main click area */}
       <button
         type="button"
         className="flex min-w-0 flex-1 items-center gap-2 text-left"
         onClick={onCreate}
       >
         <span className="text-lg">{emojiFor(t.formType)}</span>
-
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
             <span className="truncate font-medium">{t.name}</span>
@@ -100,7 +98,6 @@ function TemplateRowItem({
               {labelFor(t.formType)}
             </span>
           </div>
-
           {(t.updatedAt || t.createdAt) && (
             <div className="text-[11px] text-slate-500">
               Updated {fmtDate(t.updatedAt ?? t.createdAt)}
@@ -108,8 +105,6 @@ function TemplateRowItem({
           )}
         </div>
       </button>
-
-      {/* edit/delete actions */}
       <div className="ml-2 flex shrink-0 gap-1 opacity-0 transition-opacity group-hover:opacity-100">
         <button
           type="button"
@@ -122,7 +117,6 @@ function TemplateRowItem({
         >
           Edit
         </button>
-
         <button
           type="button"
           disabled={deleting}
@@ -144,7 +138,6 @@ function TemplateRowItem({
     </div>
   );
 }
-
 export default function TemplatesDropdown({
   align = "right",
 }: {
@@ -154,28 +147,20 @@ export default function TemplatesDropdown({
   const [loading, setLoading] = useState(false);
   const [rows, setRows] = useState<TemplateRow[]>([]);
   const [err, setErr] = useState<string | null>(null);
-
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-
   const [showNewTemplateMenu, setShowNewTemplateMenu] = useState(false);
-
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const navigate = useNavigate();
-
-  const TEMPLATE_NEW_PATH_BY_FORM: Record<
-    "MICRO_MIX" | "MICRO_MIX_WATER" | "STERILITY" | "APE" | "CHEMISTRY_MIX" | "COA",
-    string
-  > = {
+  const TEMPLATE_NEW_PATH_BY_FORM: Record<TemplateRow["formType"], string> = {
     MICRO_MIX: "/reports/micro-mix/new?mode=template",
     MICRO_MIX_WATER: "/reports/micro-mix-water/new?mode=template",
     STERILITY: "/reports/sterility/new?mode=template",
     APE: "/reports/ape/new?mode=template",
+    ENVIRONMENTAL: "/reports/environmental/new?mode=template",
     CHEMISTRY_MIX: "/reports/chemistry-mix/new?mode=template",
     COA: "/reports/coa/new?mode=template",
   };
-
-  // Close on outside click
   useEffect(() => {
     function onDocMouseDown(e: MouseEvent) {
       const t = e.target as Node;
@@ -186,8 +171,6 @@ export default function TemplatesDropdown({
     if (open) document.addEventListener("mousedown", onDocMouseDown);
     return () => document.removeEventListener("mousedown", onDocMouseDown);
   }, [open]);
-
-  // Close on Escape
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") closeAll();
@@ -195,12 +178,10 @@ export default function TemplatesDropdown({
     if (open) document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [open]);
-
   async function loadTemplates() {
     setLoading(true);
     setErr(null);
     try {
-      // You can support query params if needed: `/templates?mine=1` etc.
       const data = await api<{ items: TemplateRow[] }>("/templates");
       setRows(Array.isArray(data?.items) ? data.items : []);
     } catch (e: any) {
@@ -210,17 +191,13 @@ export default function TemplatesDropdown({
       setLoading(false);
     }
   }
-
   async function deleteTemplate(t: TemplateRow) {
     const ok = window.confirm(
       `Delete template "${t.name}"? This cannot be Restored.`,
     );
     if (!ok) return;
-
     setDeletingId(t.id);
     try {
-      // If your backend requires expectedVersion for non-admin, send it:
-      // (Adjust depending on your API contract)
       await api(`/templates/${t.id}`, {
         method: "DELETE",
         body: JSON.stringify({
@@ -229,8 +206,6 @@ export default function TemplatesDropdown({
           reason: "Delete template",
         }),
       });
-
-      // remove from UI
       setRows((prev) => prev.filter((x) => x.id !== t.id));
     } catch (e: any) {
       alert(e?.message ?? "Failed to delete template");
@@ -238,59 +213,50 @@ export default function TemplatesDropdown({
       setDeletingId(null);
     }
   }
-
-  // Lazy-load when opening
   useEffect(() => {
-    if (open) loadTemplates();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (open)
+      loadTemplates(); /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, [open]);
-
   const grouped = useMemo(() => {
     const micro = rows.filter((r) =>
-      ["MICRO_MIX", "MICRO_MIX_WATER", "STERILITY", "APE"].includes(
-        r.formType,
-      ),
+      [
+        "MICRO_MIX",
+        "MICRO_MIX_WATER",
+        "STERILITY",
+        "APE",
+        "ENVIRONMENTAL",
+      ].includes(r.formType),
     );
     const chem = rows.filter((r) =>
       ["CHEMISTRY_MIX", "COA"].includes(r.formType),
     );
     return { micro, chem };
   }, [rows]);
-
   async function createFromTemplate(t: TemplateRow) {
     closeAll();
-
     try {
       const res = await api<CreateFromTemplateResponse>(
         `/templates/${t.id}/create-report`,
         { method: "POST" },
       );
-
-      // 1) Prefer route if backend returns it
       const route = (res as any)?.route;
       if (route) {
         navigate(route);
         return;
       }
-
-      // 2) Fallback: build route from returned id + clicked template formType
       const id = (res as any)?.id;
       if (!id) {
         navigate("/templatesPage");
         return;
       }
-
       if (t.formType === "CHEMISTRY_MIX") {
         navigate(`/chemistry-reports/chemistry-mix/${id}`);
         return;
       }
-
       if (t.formType === "COA") {
         navigate(`/chemistry-reports/coa/${id}`);
         return;
       }
-
-      // Micro / Water / Sterility (your existing patterns)
       if (t.formType === "MICRO_MIX") {
         navigate(`/reports/micro-mix/${id}`);
         return;
@@ -307,50 +273,51 @@ export default function TemplatesDropdown({
         navigate(`/reports/ape/${id}`);
         return;
       }
-
-      // last fallback
+      if (t.formType === "ENVIRONMENTAL") {
+        navigate(`/reports/environmental/${id}`);
+        return;
+      }
       navigate("/templatesPage");
     } catch (e: any) {
       alert(e?.message ?? "Failed to create submission from template");
     }
   }
-
-  // function goAddTemplate() {
-  //   setOpen(false);
-  //   navigate("/templates/new");
-  // }
-
   function goTemplatesPage() {
     closeAll();
     navigate(rememberedPath("/templatesPage"));
   }
-
   function closeAll() {
     setOpen(false);
     setShowNewTemplateMenu(false);
   }
-
   function templateEditPath(t: TemplateRow) {
-    const base = TEMPLATE_NEW_PATH_BY_FORM[t.formType]; // already includes ?mode=template
+    const base = TEMPLATE_NEW_PATH_BY_FORM[t.formType];
     const glue = base.includes("?") ? "&" : "?";
     return `${base}${glue}templateId=${encodeURIComponent(t.id)}`;
   }
-
+  const newForms: {
+    id: TemplateRow["formType"];
+    name: string;
+    emoji: string;
+  }[] = [
+    { id: "MICRO_MIX", name: "Micro", emoji: "🧫" },
+    { id: "MICRO_MIX_WATER", name: "Micro Water", emoji: "💧" },
+    { id: "STERILITY", name: "Sterility", emoji: "🧪" },
+    { id: "APE", name: "APE", emoji: "🦠" },
+    { id: "ENVIRONMENTAL", name: "Environmental", emoji: "🌿" },
+    { id: "CHEMISTRY_MIX", name: "Chemistry", emoji: "🧴" },
+    { id: "COA", name: "COA", emoji: "📜" },
+  ];
   return (
     <div className="relative">
-      {/* trigger */}
       <button
         ref={btnRef}
         onClick={() => setOpen((v) => !v)}
         className="inline-flex items-center gap-1.5 px-0 py-1 text-sm font-semibold text-slate-700 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-300"
-        aria-haspopup="menu"
-        aria-expanded={open}
       >
         <span>Templates</span>
         <svg
-          className={`h-4 w-4 transition-transform ${
-            open ? "rotate-180" : "rotate-0"
-          }`}
+          className={`h-4 w-4 transition-transform ${open ? "rotate-180" : "rotate-0"}`}
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -359,7 +326,6 @@ export default function TemplatesDropdown({
           <path d="M6 9l6 6 6-6" />
         </svg>
       </button>
-
       {open && (
         <div
           ref={menuRef}
@@ -370,12 +336,10 @@ export default function TemplatesDropdown({
             align === "right" ? "right-0" : "left-0",
           ].join(" ")}
         >
-          {/* top header row */}
           <div className="flex items-center justify-between px-2 pb-1">
             <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
               Saved Templates
             </div>
-
             <button
               type="button"
               onClick={goTemplatesPage}
@@ -384,7 +348,6 @@ export default function TemplatesDropdown({
               View all
             </button>
           </div>
-
           {loading ? (
             <div className="px-2 py-3 text-sm text-slate-600">Loading…</div>
           ) : err ? (
@@ -395,7 +358,6 @@ export default function TemplatesDropdown({
             </div>
           ) : (
             <div className="max-h-[420px] overflow-y-auto pr-1">
-              {/* Micro group */}
               {grouped.micro.length > 0 && (
                 <>
                   <div className="mt-1 px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
@@ -416,12 +378,10 @@ export default function TemplatesDropdown({
                   ))}
                 </>
               )}
-
-              {/* Chemistry group */}
               {grouped.chem.length > 0 && (
                 <>
                   <div className="my-2 h-px bg-slate-100/60" />
-                  <div className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  <div className="mt-1 px-2 pb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                     Chemistry
                   </div>
                   {grouped.chem.map((t) => (
@@ -441,10 +401,7 @@ export default function TemplatesDropdown({
               )}
             </div>
           )}
-
-          {/* bottom "Add Template" */}
           <div className="mt-2 h-px bg-slate-100/60" />
-
           <div className="relative">
             <button
               type="button"
@@ -458,33 +415,15 @@ export default function TemplatesDropdown({
               </span>
               <span className="text-xs text-slate-500">Choose form ▸</span>
             </button>
-
             {showNewTemplateMenu && (
               <div className="mt-2 rounded-xl bg-white/95 shadow border border-slate-100 overflow-hidden">
-                {[
-                  { id: "MICRO_MIX", name: "Micro", emoji: "🧫" },
-                  { id: "MICRO_MIX_WATER", name: "Micro Water", emoji: "💧" },
-                  { id: "STERILITY", name: "Sterility", emoji: "🧪" },
-                  { id: "APE", name: "APE", emoji: "🧬" },
-                  { id: "CHEMISTRY_MIX", name: "Chemistry", emoji: "🧴" },
-                  { id: "COA", name: "Coa", emoji: "📜" },
-                ].map((f) => (
+                {newForms.map((f) => (
                   <button
                     key={f.id}
                     className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-slate-50"
                     onClick={() => {
                       closeAll();
-                      navigate(rememberedPath(
-                        TEMPLATE_NEW_PATH_BY_FORM[
-                          f.id as
-                            | "MICRO_MIX"
-                            | "MICRO_MIX_WATER"
-                            | "STERILITY"
-                            | "APE"
-                            | "CHEMISTRY_MIX"
-                            | "COA"
-                        ],)
-                      );
+                      navigate(rememberedPath(TEMPLATE_NEW_PATH_BY_FORM[f.id]));
                     }}
                   >
                     <span className="text-lg">{f.emoji}</span>

@@ -40,6 +40,7 @@ model Report {
   microMix              MicroMixDetails?
   microMixWater         MicroMixWaterDetails?
   sterility             sterilityDetails?
+  environmental         EnvironmentalDetails?
   ape                   ApeDetails?
   apeValidationReport   ApeValidationReportDetails?
   apeReport             ApeReportDetails?
@@ -196,6 +197,25 @@ model sterilityDetails {
   footerRevNo         String?
   footerDateEffective DateTime?
   report              Report    @relation(fields: [reportId], references: [id], onDelete: Cascade)
+}
+
+model EnvironmentalDetails {
+  reportId            String       @id
+  client              String?
+  dateSent            DateTime?
+  dateTested          DateTime?
+  samples             Json         @default("[]")
+  comments            String?
+  corrections         Json?
+  status              ReportStatus @default(DRAFT)
+  lockedAt            DateTime?
+  createdBy           String?
+  updatedBy           String?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+  footerRevNo         String?
+  footerDateEffective DateTime?
+  report              Report       @relation(fields: [reportId], references: [id], onDelete: Cascade)
 }
 
 model ApeDetails {
@@ -723,6 +743,7 @@ model ClientNotificationEmail {
 }
 
 enum FormType {
+  ENVIRONMENTAL
   SYSTEM_SUITABILITY
   MICRO_MIX
   MICRO_MIX_WATER
@@ -1092,7 +1113,8 @@ enum AttachmentVisibility {
 }
 
 model DashboardReport {
-  id String @id @default(cuid())
+  environmentalSamples Json?
+  id                   String @id @default(cuid())
 
   // Source tracking
   sourceType String // MICRO_REPORT or CHEMISTRY_REPORT

@@ -131,6 +131,7 @@ async function resolveAuditRef(
   if (
     entity === 'MicroMixDetails' ||
     entity === 'MicroMixWaterDetails' ||
+    entity === 'EnvironmentalDetails' ||
     entity === 'sterilityDetails'
   ) {
     const reportId = row.reportId ?? null;
@@ -342,6 +343,7 @@ function resolveAction(
   const isDetailReport =
     entity === 'MicroMixDetails' ||
     entity === 'MicroMixWaterDetails' ||
+    entity === 'EnvironmentalDetails' ||
     entity === 'sterilityDetails' ||
     entity === 'ChemistryMixDetails' ||
     entity === 'COADetails';
@@ -508,6 +510,7 @@ function resolveDetails(
   const isDetailReport =
     entity === 'MicroMixDetails' ||
     entity === 'MicroMixWaterDetails' ||
+    entity === 'EnvironmentalDetails' ||
     entity === 'sterilityDetails' ||
     entity === 'ChemistryMixDetails' ||
     entity === 'COADetails';
@@ -769,7 +772,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
                   ? { chemistryId: where.chemistryId }
                   : where;
 
-            before = await (this as any)[entity].findUnique({
+            const delegate =
+              entity === 'EnvironmentalDetails'
+                ? this.environmentalDetails
+                : (this as any)[entity];
+            before = await delegate.findUnique({
               where: uniqueWhere,
             });
           }
@@ -871,8 +878,26 @@ export class PrismaService extends PrismaClient implements OnModuleInit {
         }
 
         if (action === 'update') {
-          const diff = computeDiff(before || {}, patch);
-          changes = diff || {};
+          if (entity === 'EnvironmentalDetails' && before && after) {
+            // Compare persisted values, not Prisma update instructions.
+            const diff: { before: AnyObj; after: AnyObj } = {
+              before: {},
+              after: {},
+            };
+            for (const key of Object.keys(patch)) {
+              if (OMIT_FIELDS.has(key)) continue;
+              const oldValue = before[key] ?? null;
+              const newValue = after[key] ?? null;
+              if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) {
+                diff.before[key] = prune(oldValue);
+                diff.after[key] = prune(newValue);
+              }
+            }
+            changes = diff;
+          } else {
+            const diff = computeDiff(before || {}, patch);
+            changes = diff || {};
+          }
         }
 
         if (action === 'delete') {

@@ -1,3 +1,4 @@
+import EnvironmentalReportFormView from "../Reports/EnviromentalReportFormView";
 import { ClientReleasedLabReport } from "../LabReports/SystemSuitability60ReportFormView";
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
@@ -58,6 +59,7 @@ import {
   type ApeReportStatus,
 } from "../../utils/apeReportFormWorkflow";
 import { socket } from "../../lib/socket";
+import { canShowEnvironmentalUpdateButton } from "../../utils/environmentalReportFormWorkflow";
 
 // -----------------------------
 // Types
@@ -179,7 +181,8 @@ const CLIENT_APE_STATUSES: DashboardStatus[] = [
 type BulkWorkflowGroup = "MICRO" | "STERILITY" | "APE" | "CHEMISTRY" | "COA";
 
 function getBulkWorkflowGroup(r: Report): BulkWorkflowGroup {
-  if (r.formType === "STERILITY") return "STERILITY";
+  if (r.formType === "STERILITY" || r.formType === "ENVIRONMENTAL")
+    return "STERILITY";
   if (r.formType === "APE") return "APE";
   if (r.formType === "COA") return "COA";
   if (r.formType === "CHEMISTRY_MIX") return "CHEMISTRY";
@@ -187,6 +190,7 @@ function getBulkWorkflowGroup(r: Report): BulkWorkflowGroup {
 }
 
 function getNextStatusesForReport(r: Report): string[] {
+  if (r.formType === "ENVIRONMENTAL") return [];
   const s = String(r.status);
 
   if (r.formType === "APE") {
@@ -230,6 +234,7 @@ const formTypeToSlug: Record<string, string> = {
   MICRO_MIX: "micro-mix",
   MICRO_MIX_WATER: "micro-mix-water",
   STERILITY: "sterility",
+  ENVIRONMENTAL: "environmental",
   APE: "ape",
   CHEMISTRY_MIX: "chemistry-mix",
   COA: "coa",
@@ -334,6 +339,8 @@ function canUpdateThisReport(r: Report, user?: any) {
   if (user?.role !== "CLIENT") return false;
   if (getFormPrefix(r.formNumber) !== user?.clientCode) return false;
 
+  if (r.formType === "ENVIRONMENTAL")
+    return canShowEnvironmentalUpdateButton(user?.role, String(r.status));
   if (r.formType === "STERILITY") {
     const sterilityFieldsUsedOnForm = [
       "client",
@@ -485,6 +492,7 @@ const REPORT_NOT_GENERATED_STATUSES = new Set([
 function defaultViewPane(report: Report): ViewPane {
   const status = String(report.status || "").toUpperCase();
   const formType = String(report.formType || "").toUpperCase();
+  if (formType === "ENVIRONMENTAL") return "FORM";
 
   // -------------------------------------------------
   // 1. Draft / correction / change stages → FORM
@@ -645,6 +653,17 @@ function BulkPrintArea({
               />
             </div>
           );
+        } else if (r.formType === "ENVIRONMENTAL") {
+          return (
+            <div key={r.id} className="report-page env-bulk-page">
+              <EnvironmentalReportFormView
+                report={r}
+                showSwitcher={false}
+                isBulkPrint
+                pane="FORM"
+              />
+            </div>
+          );
         } else if (r.formType === "STERILITY") {
           return (
             <div key={r.id} className="report-page">
@@ -774,6 +793,7 @@ const CLIENT_FORM_FILTERS = [
   "MICRO",
   "MICROWATER",
   "STERILITY",
+  "ENVIRONMENTAL",
   "APE",
   "SYS",
   "ID",
@@ -813,9 +833,13 @@ function isClientDashboardReport(report: Report): boolean {
   if (isReleasedLabReport(report)) return true;
   const sourceType = report.sourceType;
   if (
-    ["MICRO_MIX", "MICRO_MIX_WATER", "STERILITY", "APE"].includes(
-      report.formType,
-    )
+    [
+      "MICRO_MIX",
+      "MICRO_MIX_WATER",
+      "STERILITY",
+      "APE",
+      "ENVIRONMENTAL",
+    ].includes(report.formType)
   ) {
     return !sourceType || sourceType === "MICRO_REPORT";
   }
@@ -1325,7 +1349,7 @@ export default function ClientDashboard() {
           ? CLIENT_APE_STATUSES
           : formFilter === "CHEMISTRY" || formFilter === "COA"
             ? CLIENT_CHEM_STATUSES
-            : formFilter === "STERILITY"
+            : formFilter === "STERILITY" || formFilter === "ENVIRONMENTAL"
               ? CLIENT_APE_STATUSES
               : CLIENT_MICRO_STATUSES;
 
@@ -2421,6 +2445,8 @@ export default function ClientDashboard() {
         return "Micro";
       case "MICROWATER":
         return "Micro Water";
+      case "ENVIRONMENTAL":
+        return "Environmental";
       case "STERILITY":
         return "Sterility";
       case "APE":
@@ -2606,7 +2632,7 @@ export default function ClientDashboard() {
             ? CLIENT_APE_STATUSES.map(String)
             : formFilter === "CHEMISTRY" || formFilter === "COA"
               ? CLIENT_CHEM_STATUSES.map(String)
-              : formFilter === "STERILITY"
+              : formFilter === "STERILITY" || formFilter === "ENVIRONMENTAL"
                 ? CLIENT_APE_STATUSES.map(String)
                 : CLIENT_MICRO_STATUSES.map(String);
 
@@ -4019,6 +4045,7 @@ export default function ClientDashboard() {
   page-break-inside: auto !important;
 }
 
+      #bulk-print-root .report-page.env-bulk-page { min-height:0!important; height:auto!important; break-inside:auto!important; page-break-inside:auto!important; }
       #bulk-print-root .report-page + .report-page {
         break-before: page;
         page-break-before: always;
@@ -4265,15 +4292,17 @@ export default function ClientDashboard() {
                     ? "Micro"
                     : ft === "MICROWATER"
                       ? "Micro Water"
-                      : ft === "STERILITY"
-                        ? "Sterility"
-                        : ft === "COA"
-                          ? "Coa"
-                          : ft === "APE"
-                            ? "APE"
-                            : ft === "SYS" || ft === "ID"
-                              ? ft
-                              : "Chemistry"}
+                      : ft === "ENVIRONMENTAL"
+                        ? "Environmental"
+                        : ft === "STERILITY"
+                          ? "Sterility"
+                          : ft === "COA"
+                            ? "Coa"
+                            : ft === "APE"
+                              ? "APE"
+                              : ft === "SYS" || ft === "ID"
+                                ? ft
+                                : "Chemistry"}
               </button>
             );
           })}
@@ -4734,6 +4763,7 @@ export default function ClientDashboard() {
                       r.formType === "MICRO_MIX" ||
                       r.formType === "MICRO_MIX_WATER" ||
                       r.formType === "STERILITY" ||
+                      r.formType === "ENVIRONMENTAL" ||
                       r.formType === "APE";
 
                     const isChemistry =
@@ -4825,7 +4855,8 @@ export default function ClientDashboard() {
                             <span
                               className={classNames(
                                 "inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium whitespace-nowrap ring-1",
-                                (r.formType === "STERILITY" ||
+                                (r.formType === "ENVIRONMENTAL" ||
+                                r.formType === "STERILITY" ||
                                 r.formType === "APE"
                                   ? STERILITY_STATUS_COLORS[
                                       r.status as SterilityReportStatus
@@ -5154,6 +5185,8 @@ export default function ClientDashboard() {
                     className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
                     disabled={
                       printingSingle ||
+                      (selectedReport.formType === "ENVIRONMENTAL" &&
+                        selectedViewPane !== "FORM") ||
                       (selectedViewPane === "REPORT" &&
                         shouldShowReportNotGenerated(
                           String(selectedReport.status),
@@ -5169,6 +5202,15 @@ export default function ClientDashboard() {
                     }
                     onClick={() => {
                       if (printingSingle) return;
+                      if (
+                        selectedReport.formType === "ENVIRONMENTAL" &&
+                        selectedViewPane !== "FORM"
+                      ) {
+                        toast.error(
+                          "Only the Environmental submission can be printed at this stage",
+                        );
+                        return;
+                      }
 
                       if (
                         selectedViewPane === "REPORT" &&
@@ -5352,6 +5394,12 @@ export default function ClientDashboard() {
                     pane={selectedViewPane}
                   />
                 </>
+              ) : selectedReport?.formType === "ENVIRONMENTAL" ? (
+                <EnvironmentalReportFormView
+                  report={selectedReport}
+                  showSwitcher={false}
+                  pane={selectedViewPane}
+                />
               ) : selectedReport?.formType === "STERILITY" ? (
                 <>
                   <SterilityReportFormView
@@ -5490,7 +5538,8 @@ export default function ClientDashboard() {
                               <span
                                 className={classNames(
                                   "inline-flex items-center rounded-full px-2.5 py-1 text-xs font-medium ring-1",
-                                  (r.formType === "STERILITY" ||
+                                  (r.formType === "ENVIRONMENTAL" ||
+                                  r.formType === "STERILITY" ||
                                   r.formType === "APE"
                                     ? STERILITY_STATUS_COLORS[
                                         r.status as SterilityReportStatus

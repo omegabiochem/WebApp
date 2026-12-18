@@ -1,3 +1,4 @@
+
 import React, { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import MicroMixReportFormView from "../Reports/MicroMixReportFormView";
@@ -52,6 +53,8 @@ import {
   IdentificationDashboardSheet,
   IdentificationWorkspaceReport,
 } from "../LabReports/IdentificationReportFormView";
+import { canShowEnvironmentalUpdateButton } from "../../utils/environmentalReportFormWorkflow";
+import EnvironmentalReportFormView from "../Reports/EnviromentalReportFormView";
 
 // -----------------------------
 // Types
@@ -218,6 +221,7 @@ function getReportKind(r: Report): ReportKind {
 }
 
 function getNextStatusesForReport(r: Report): string[] {
+  if (r.formType === "ENVIRONMENTAL") return [];
   // SYS status transitions require individual electronic signatures.
   if (isInternalReport(r)) return [];
   const s = String(r.status);
@@ -252,6 +256,7 @@ const formTypeToSlug: Record<string, string> = {
   MICRO_MIX: "micro-mix",
   MICRO_MIX_WATER: "micro-mix-water",
   STERILITY: "sterility",
+  ENVIRONMENTAL: "environmental",
   APE: "ape",
 };
 function classNames(...xs: Array<string | false | null | undefined>) {
@@ -493,6 +498,17 @@ function BulkPrintArea({
           );
         }
 
+        if (r.formType === "ENVIRONMENTAL")
+          return (
+            <div key={r.id} className="report-page env-bulk-page">
+              <EnvironmentalReportFormView
+                report={r}
+                showSwitcher={false}
+                isBulkPrint
+                pane="FORM"
+              />
+            </div>
+          );
         if (r.formType === "STERILITY") {
           return (
             <div key={r.id} className="report-page">
@@ -580,6 +596,7 @@ const DEFAULT_MICRO_FILTERS = {
     | "MICRO"
     | "MICRO_WATER"
     | "STERILITY"
+    | "ENVIRONMENTAL"
     | "APE"
     | "SYS"
     | "ID",
@@ -909,6 +926,8 @@ export default function MicroDashboard() {
         return "MICRO";
       case "MICRO_MIX_WATER":
         return "MICRO_WATER";
+      case "ENVIRONMENTAL":
+        return "ENVIRONMENTAL";
       case "STERILITY":
         return "STERILITY";
       case "APE":
@@ -970,6 +989,7 @@ export default function MicroDashboard() {
     | "MICRO"
     | "MICRO_WATER"
     | "STERILITY"
+    | "ENVIRONMENTAL"
     | "APE"
     | "SYS"
     | "ID";
@@ -1521,7 +1541,11 @@ export default function MicroDashboard() {
   const statusOptions = useMemo(() => {
     if (formFilter === "ID" || formFilter === "SYS") return SYS_ONLY_STATUSES;
     if (formFilter === "ALL") return ALL_STATUS_OPTIONS;
-    if (formFilter === "STERILITY" || formFilter === "APE") {
+    if (
+      formFilter === "ENVIRONMENTAL" ||
+      formFilter === "STERILITY" ||
+      formFilter === "APE"
+    ) {
       return STERILITY_ONLY_STATUSES;
     }
 
@@ -1718,6 +1742,8 @@ export default function MicroDashboard() {
     if (isTerminalStatus(r.status)) return false;
 
     const role = user?.role as Role | undefined;
+    if (r.formType === "ENVIRONMENTAL")
+      return canShowEnvironmentalUpdateButton(role, String(r.status));
     if (isId(r))
       return (
         (r.status === "UNDER_TESTING_REVIEW" &&
@@ -2045,7 +2071,10 @@ export default function MicroDashboard() {
       updatedReport = await setStatus(r, nextStatus, reason);
     };
 
-    const isSterility = r.formType === "STERILITY" || r.formType === "APE";
+    const isSterility =
+      r.formType === "ENVIRONMENTAL" ||
+      r.formType === "STERILITY" ||
+      r.formType === "APE";
 
     if (isSterility) {
       if (r.status === "SUBMITTED_BY_CLIENT") {
@@ -2254,6 +2283,8 @@ export default function MicroDashboard() {
         return "Micro";
       case "MICRO_WATER":
         return "Micro Water";
+      case "ENVIRONMENTAL":
+        return "Environmental";
       case "STERILITY":
         return "Sterility";
       case "APE":
@@ -2609,7 +2640,9 @@ export default function MicroDashboard() {
     }
 
     setSelectedModalMode("VIEW");
-    setSelectedViewPane(defaultViewPane());
+    setSelectedViewPane(
+      clicked.formType === "ENVIRONMENTAL" ? "FORM" : defaultViewPane(),
+    );
     setSelectedReport(clicked);
   }
 
@@ -3577,6 +3610,7 @@ export default function MicroDashboard() {
       #bulk-print-root .sys-bulk-page { min-height: 0 !important; height: auto !important; }
       #bulk-print-root .sys-sheet { position: static !important; width: 100% !important; min-height: 0 !important; margin: 0 !important; padding: 0 4mm !important; box-shadow: none !important; border: none !important; }
       #bulk-print-root .sys-sheet, #bulk-print-root .sys-sheet * { visibility: visible !important; }
+      #bulk-print-root .report-page.env-bulk-page { min-height:0!important; height:auto!important; break-inside:auto!important; page-break-inside:auto!important; }
       #bulk-print-root .report-page + .report-page {
         break-before: page;
         page-break-before: always;
@@ -3788,6 +3822,7 @@ export default function MicroDashboard() {
               "MICRO",
               "MICRO_WATER",
               "STERILITY",
+              "ENVIRONMENTAL",
               "APE",
               "SYS",
               "ID",
@@ -3810,13 +3845,15 @@ export default function MicroDashboard() {
                   ? "All"
                   : ft === "MICRO"
                     ? "Micro"
-                    : ft === "STERILITY"
-                      ? "Sterility"
-                      : ft === "APE"
-                        ? "APE"
-                        : ft === "SYS" || ft === "ID"
-                          ? ft
-                          : "Micro Water"}
+                    : ft === "ENVIRONMENTAL"
+                      ? "Environmental"
+                      : ft === "STERILITY"
+                        ? "Sterility"
+                        : ft === "APE"
+                          ? "APE"
+                          : ft === "SYS" || ft === "ID"
+                            ? ft
+                            : "Micro Water"}
               </button>
             );
           })}
@@ -4274,6 +4311,7 @@ export default function MicroDashboard() {
                         r.status === "PRELIMINARY_APPROVED");
 
                     const badgeClass =
+                      r.formType === "ENVIRONMENTAL" ||
                       r.formType === "STERILITY" ||
                       r.formType === "APE" ||
                       isInternalReport(r)
@@ -4613,12 +4651,23 @@ export default function MicroDashboard() {
                 <button
                   disabled={
                     printingSingle ||
+                    (selectedReport.formType === "ENVIRONMENTAL" &&
+                      selectedViewPane !== "FORM") ||
                     (isInternalReport(selectedReport) &&
                       selectedViewPane === "ATTACHMENTS")
                   }
                   className="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-200 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
                   onClick={() => {
                     if (printingSingle) return;
+                    if (
+                      selectedReport.formType === "ENVIRONMENTAL" &&
+                      selectedViewPane !== "FORM"
+                    ) {
+                      toast.error(
+                        "Only the Environmental submission can be printed at this stage",
+                      );
+                      return;
+                    }
 
                     logUiEvent({
                       action: "UI_PRINT_SINGLE",
@@ -4784,6 +4833,12 @@ export default function MicroDashboard() {
                   showSwitcher={false}
                   pane={selectedViewPane}
                   onPaneChange={setSelectedViewPane}
+                />
+              ) : selectedReport.formType === "ENVIRONMENTAL" ? (
+                <EnvironmentalReportFormView
+                  report={selectedReport}
+                  showSwitcher={false}
+                  pane={selectedViewPane}
                 />
               ) : selectedReport.formType === "STERILITY" ? (
                 <SterilityReportFormView

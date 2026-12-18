@@ -137,6 +137,8 @@ function getFormTypesFromQuery(form?: string): FormType[] {
     case 'MICROWATER':
       return ['MICRO_MIX_WATER'];
 
+    case 'ENVIRONMENTAL':
+      return ['ENVIRONMENTAL'];
     case 'STERILITY':
       return ['STERILITY'];
 
@@ -156,6 +158,7 @@ function getFormTypesFromQuery(form?: string): FormType[] {
         'MICRO_MIX',
         'MICRO_MIX_WATER',
         'STERILITY',
+        'ENVIRONMENTAL',
         'APE',
         'SYSTEM_SUITABILITY',
       ];

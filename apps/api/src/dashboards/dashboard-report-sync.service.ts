@@ -340,6 +340,7 @@ export class DashboardReportSyncService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
@@ -369,6 +370,7 @@ export class DashboardReportSyncService {
       report.microMix ??
       report.microMixWater ??
       report.sterility ??
+      report.environmental ??
       report.ape ??
       null;
 
@@ -409,6 +411,7 @@ export class DashboardReportSyncService {
       footerRevNo: (details as any)?.footerRevNo ?? null,
       footerDateEffective: (details as any)?.footerDateEffective ?? null,
 
+      environmentalSamples: this.jsonOrDbNull(report.environmental?.samples),
       // MicroMix + MicroMixWater fields
       testSopNo: (details as any)?.testSopNo ?? null,
       preliminaryResults: (details as any)?.preliminaryResults ?? null,
@@ -549,6 +552,7 @@ export class DashboardReportSyncService {
       footerRevNo: (details as any)?.footerRevNo ?? null,
       footerDateEffective: (details as any)?.footerDateEffective ?? null,
 
+      environmentalSamples: Prisma.DbNull,
       // Micro fields should be null for chemistry dashboard rows
       testSopNo: null,
       preliminaryResults: null,

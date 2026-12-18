@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { normalizeEnvironmentalSamples } from '../reports/environmental-submission';
+import { DashboardReportSyncService } from '../dashboards/dashboard-report-sync.service';
 import {
   BadRequestException,
   ConflictException,
@@ -32,7 +35,10 @@ function seqPad(num: number): string {
 
 @Injectable()
 export class TemplatesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly dashboardSync: DashboardReportSyncService,
+  ) {}
 
   private resolveClientCode(user: AuthedUser, dtoClientCode?: string) {
     // CLIENT must always be scoped to their own clientCode
@@ -459,6 +465,12 @@ export class TemplatesService {
       data.microMix = { create: clean };
     } else if (template.formType === 'MICRO_MIX_WATER') {
       data.microMixWater = { create: clean };
+    } else if (template.formType === 'ENVIRONMENTAL') {
+      if (!['CLIENT', 'ADMIN', 'SYSTEMADMIN'].includes(user.role))
+        throw new ForbiddenException(
+          'Not allowed to create Environmental submission',
+        );
+      data.environmental = { create: clean };
     } else if (template.formType === 'STERILITY') {
       data.sterility = { create: clean };
     } else if (template.formType === 'APE') {
@@ -467,8 +479,7 @@ export class TemplatesService {
           ...clean,
           footerRevNo: clean.footerRevNo ?? 'Rev-00',
           footerDateEffective:
-            clean.footerDateEffective ??
-            new Date('2026-07-10T12:00:00.000Z'),
+            clean.footerDateEffective ?? new Date('2026-07-10T12:00:00.000Z'),
         },
       };
     } else {
@@ -485,6 +496,10 @@ export class TemplatesService {
         reportNumber: true,
         formType: true,
         clientCode: true,
+        // Include initial persisted sample values in the creation audit.
+        ...(template.formType === 'ENVIRONMENTAL'
+          ? { environmental: true }
+          : {}),
       },
     });
 
@@ -507,6 +522,8 @@ export class TemplatesService {
       },
     });
 
+    if (created.formType === 'ENVIRONMENTAL')
+      await this.dashboardSync.syncMicroReport(created.id);
     const route =
       created.formType === 'MICRO_MIX'
         ? `/reports/micro-mix/${created.id}`
@@ -514,7 +531,9 @@ export class TemplatesService {
           ? `/reports/micro-mix-water/${created.id}`
           : created.formType === 'STERILITY'
             ? `/reports/sterility/${created.id}`
-            : `/reports/ape/${created.id}`;
+            : created.formType === 'ENVIRONMENTAL'
+              ? `/reports/environmental/${created.id}`
+              : `/reports/ape/${created.id}`;
 
     return { route };
   }
@@ -536,6 +555,16 @@ export class TemplatesService {
     delete obj.version;
     delete obj.corrections;
 
+    if (formType === 'ENVIRONMENTAL')
+      return {
+        client: String(obj.client ?? ''),
+        dateSent: new Date(),
+        comments: String(obj.comments ?? ''),
+        samples: normalizeEnvironmentalSamples(obj.samples ?? []).map((r) => ({
+          ...r,
+          id: randomUUID(),
+        })),
+      };
     obj.dateSent = new Date();
 
     // -------- date coercion (MICRO/WATER/STERILITY/ CHEM)

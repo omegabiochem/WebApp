@@ -48,6 +48,8 @@ const slugToFormType = (slug: string): FormType | null => {
       return 'MICRO_MIX';
     case 'micro-mix-water':
       return 'MICRO_MIX_WATER';
+    case 'environmental':
+      return 'ENVIRONMENTAL';
     case 'sterility':
       return 'STERILITY';
     case 'ape':
@@ -333,12 +335,12 @@ export class ReportsController {
     return this.svc.findApeChildByParent(parentReportId, reportType);
   }
   @Get(':id')
-  get(@Param('id') id: string) {
-    return this.svc.get(id);
+  get(@Req() req: any, @Param('id') id: string) {
+    return this.svc.get(id, req.user);
   }
   @Get()
-  findAll() {
-    return this.svc.findAll();
+  findAll(@Req() req: any) {
+    return this.svc.findAll(req.user);
   }
   @Patch(':id')
   patch(@Req() req: any, @Param('id') id: string, @Body() body: any) {
@@ -402,8 +404,8 @@ export class ReportsController {
     return this.svc.createCorrections(req.user, id, body);
   }
   @Get(':id/corrections')
-  listCorrections(@Param('id') id: string) {
-    return this.svc.listCorrections(id);
+  listCorrections(@Req() req: any, @Param('id') id: string) {
+    return this.svc.listCorrections(id, req.user);
   }
   @Patch(':id/corrections/:cid')
   resolveCorrection(
@@ -426,7 +428,7 @@ export class ReportsController {
     return this.svc.addAttachment(req.user, id, file, body);
   }
   @Get(':id/attachments')
-  async listAttachments(@Param('id') id: string) {
-    return this.svc.listAttachments(id);
+  async listAttachments(@Req() req: any, @Param('id') id: string) {
+    return this.svc.listAttachments(id, req.user);
   }
 }

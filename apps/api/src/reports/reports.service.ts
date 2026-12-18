@@ -21,6 +21,7 @@ import {
   SystemSuitabilityResult as Result,
 } from '@prisma/client';
 
+
 import { ReportsGateway } from './reports.gateway';
 import { PrismaService } from 'prisma/prisma.service';
 import { ESignService } from '../auth/esign.service';
@@ -45,6 +46,8 @@ import {
 import * as fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { assertEnvironmentalAccess, assertEnvironmentalPatch, environmentalCorrectionKey, environmentalFieldAllowed, environmentalValue, normalizeEnvironmentalSamples, validateEnvironmentalSubmission } from './environmental-submission';
+
 
 // ----------------------------
 // Which roles may edit which fields (unchanged)
@@ -816,7 +819,7 @@ function _getCorrectionsArray(r: any): CorrectionItem[] {
 // Which details relation to use for a given formType
 type MicroFormType = Extract<
   FormType,
-  'MICRO_MIX' | 'MICRO_MIX_WATER' | 'STERILITY' | 'APE'
+  'MICRO_MIX' | 'MICRO_MIX_WATER' | 'STERILITY' | 'APE' | 'ENVIRONMENTAL'
 >;
 
 type LabReportType = Extract<
@@ -878,11 +881,12 @@ const REPORT_DETAILS_RELATION: Record<
 
 const DETAILS_RELATION: Record<
   MicroFormType,
-  'microMix' | 'microMixWater' | 'sterility' | 'ape'
+  'microMix' | 'microMixWater' | 'sterility' | 'ape' | 'environmental'
 > = {
   MICRO_MIX: 'microMix',
   MICRO_MIX_WATER: 'microMixWater',
   STERILITY: 'sterility',
+  ENVIRONMENTAL: 'environmental',
   APE: 'ape',
 };
 
@@ -895,6 +899,8 @@ function detailsDelegate(prisma: PrismaService, t: FormType) {
       return prisma.microMixWaterDetails;
     case 'STERILITY':
       return prisma.sterilityDetails;
+    case 'ENVIRONMENTAL':
+      return prisma.environmentalDetails;
     case 'APE':
       return prisma.apeDetails;
 
@@ -935,6 +941,7 @@ function pickDetails(r: any) {
     r.microMix ??
     r.microMixWater ??
     r.sterility ??
+    r.environmental ??
     r.ape ??
     r.apeValidationReport ??
     r.apeReport ??
@@ -948,6 +955,7 @@ function flattenReport(r: any) {
     microMix,
     microMixWater,
     sterility,
+    environmental,
     ape,
     apeValidationReport,
     apeReport,
@@ -967,7 +975,11 @@ function flattenReport(r: any) {
 function getDeptLetterForForm(formType: FormType) {
   if (formType === 'APE') return 'APE';
 
-  if (formType.startsWith('MICRO') || formType === 'STERILITY') {
+  if (
+    formType.startsWith('MICRO') ||
+    formType === 'STERILITY' ||
+    formType === 'ENVIRONMENTAL'
+  ) {
     return 'OM';
   }
 
@@ -978,7 +990,11 @@ function shouldAssignReportNumber(
   formType: FormType,
   nextStatus: ReportStatus,
 ) {
-  if (formType === 'STERILITY' || formType === 'APE') {
+  if (
+    formType === 'STERILITY' ||
+    formType === 'APE' ||
+    formType === 'ENVIRONMENTAL'
+  ) {
     return nextStatus === 'UNDER_TESTING_REVIEW';
   }
 
@@ -1104,6 +1120,8 @@ function updateDetailsByType(
       return tx.microMixWaterDetails.update({ where: { reportId }, data });
     case 'STERILITY':
       return tx.sterilityDetails.update({ where: { reportId }, data });
+    case 'ENVIRONMENTAL':
+      return tx.environmentalDetails.update({ where: { reportId }, data });
     case 'APE':
       return tx.apeDetails.update({ where: { reportId }, data });
     default:
@@ -1138,7 +1156,9 @@ function updateLabReportDetailsByType(
 }
 
 function transitionsFor(formType: FormType) {
-  return formType === 'STERILITY' || formType === 'APE'
+  return formType === 'STERILITY' ||
+    formType === 'APE' ||
+    formType === 'ENVIRONMENTAL'
     ? STERILITY_STATUS_TRANSITIONS
     : STATUS_TRANSITIONS;
 }
@@ -1267,6 +1287,7 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
         apeValidationReport: true,
         apeReport: true,
@@ -1446,6 +1467,7 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
         apeValidationReport: true,
         apeReport: true,
@@ -1559,6 +1581,10 @@ export class ReportsService {
       throw new BadRequestException(
         'Use the dedicated System Suitability endpoint',
       );
+    if (body?.formType === 'ENVIRONMENTAL' && reportType)
+      throw new BadRequestException(
+        'Environmental submissions cannot specify a child report type',
+      );
     if (reportType) {
       return this.createLabReportDraft(user, body);
     }
@@ -1621,6 +1647,7 @@ export class ReportsService {
         footerRevNo: 'Rev-01',
         footerDateEffective: new Date('2026-03-10T12:00:00.000Z'),
       },
+      ENVIRONMENTAL: { footerRevNo: null, footerDateEffective: null },
       STERILITY: {
         footerRevNo: 'Rev-01',
         footerDateEffective: new Date('2026-03-10T12:00:00.000Z'),
@@ -1631,6 +1658,12 @@ export class ReportsService {
       },
     } as const;
 
+    if (formType === 'ENVIRONMENTAL') {
+      for (const key of Object.keys(rest))
+        if (!['client', 'dateSent', 'samples', 'comments'].includes(key))
+          delete rest[key];
+      rest.samples = normalizeEnvironmentalSamples(rest.samples ?? []);
+    }
     const footerDefaults = FOOTER_BY_FORM_TYPE[formType as MicroFormType];
 
     const created = await this.prisma.report.create({
@@ -1654,6 +1687,7 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
@@ -1682,7 +1716,11 @@ export class ReportsService {
     const flat = flattenReport(created);
     const response = await this.addCreatorName(flat);
 
-    this.reportsGateway.notifyReportCreated(response);
+    this.reportsGateway.notifyReportCreated(
+      created.formType === 'ENVIRONMENTAL'
+        ? { id: created.id, formType: created.formType }
+        : response,
+    );
 
     return response;
   }
@@ -1705,13 +1743,14 @@ export class ReportsService {
   //   return flattenReport(r);
   // }
 
-  async get(id: string) {
+  async get(id: string, actor?: { role: UserRole; clientCode?: string }) {
     const r = await this.prisma.report.findUnique({
       where: { id },
       include: {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
         apeValidationReport: true,
         apeReport: true,
@@ -1724,14 +1763,32 @@ export class ReportsService {
       throw new NotFoundException('Report not found');
     }
     this.assertLegacyReport(r);
-
+    assertEnvironmentalAccess(actor, r);
+    if (r.formType === 'ENVIRONMENTAL') {
+      const attachments = r.attachments
+        .filter(
+          (a) =>
+            !a.deletedAt &&
+            (actor?.role === 'CLIENT'
+              ? ['ALL', 'CLIENT_ONLY'].includes(a.visibility)
+              : a.visibility !== 'CLIENT_ONLY'),
+        )
+        .map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          kind: a.kind,
+          visibility: a.visibility,
+          createdAt: a.createdAt,
+        }));
+      return this.addCreatorName({ ...flattenReport(r), attachments });
+    }
     const flat = flattenReport(r);
 
     return this.addCreatorName(flat);
   }
 
   async updateLabReportDraft(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     current: any,
     patchIn: any,
@@ -1795,6 +1852,7 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
         apeValidationReport: true,
         apeReport: true,
@@ -1812,7 +1870,7 @@ export class ReportsService {
   }
 
   async update(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     patchIn: any,
   ) {
@@ -1822,11 +1880,20 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
     if (!current) throw new NotFoundException('Report not found');
     this.assertLegacyReport(current);
+    assertEnvironmentalAccess(user, current);
+    if (
+      patchIn?.formType === 'ENVIRONMENTAL' &&
+      current.formType !== 'ENVIRONMENTAL'
+    )
+      throw new BadRequestException(
+        'Cannot convert existing report to Environmental',
+      );
     if (
       patchIn?.formType === FormType.SYSTEM_SUITABILITY ||
       patchIn?.reportType === ReportType.SYSTEM_SUITABILITY_REPORT
@@ -1869,6 +1936,54 @@ export class ReportsService {
     // ---------------------------------------------------------
 
     const fieldKeys = Object.keys(patch).filter((f) => f !== 'status');
+    if (current.formType === 'ENVIRONMENTAL') {
+      const before = pickDetails(current);
+      if (typeof expectedVersion !== 'number')
+        throw new BadRequestException('expectedVersion is required');
+      if (['LOCKED', 'VOID', 'APPROVED'].includes(current.status))
+        throw new ForbiddenException('Environmental submission is read-only');
+      assertEnvironmentalPatch(user.role, current.status, before, patch);
+      if (
+        patch.status &&
+        ![
+          'DRAFT',
+          'UNDER_DRAFT_REVIEW',
+          'SUBMITTED_BY_CLIENT',
+          'UNDER_TESTING_REVIEW',
+          'CHANGE_REQUESTED',
+          'CORRECTION_REQUESTED',
+          'UNDER_CHANGE_UPDATE',
+          'UNDER_CORRECTION_UPDATE',
+        ].includes(patch.status)
+      )
+        throw new BadRequestException(
+          'Environmental report design is not yet enabled for release',
+        );
+      if (patch.status === 'SUBMITTED_BY_CLIENT')
+        validateEnvironmentalSubmission({ ...before, ...patch });
+      if (
+        (patch.status === 'UNDER_CHANGE_UPDATE' &&
+          current.status !== 'CHANGE_REQUESTED') ||
+        (patch.status === 'UNDER_CORRECTION_UPDATE' &&
+          current.status !== 'CORRECTION_REQUESTED')
+      )
+        throw new BadRequestException('No matching request to approve');
+      if (['CHANGE_REQUESTED', 'CORRECTION_REQUESTED'].includes(patch.status)) {
+        if (
+          !['SUBMITTED_BY_CLIENT', 'UNDER_TESTING_REVIEW'].includes(
+            current.status,
+          ) ||
+          !Array.isArray(before.corrections) ||
+          !before.corrections.some((c: any) => c.status === 'OPEN')
+        )
+          throw new BadRequestException('Select correction fields first');
+        if (
+          (workflowReturnStatus && workflowReturnStatus !== current.status) ||
+          (previousStatus && previousStatus !== current.status)
+        )
+          throw new BadRequestException('Invalid correction return status');
+      }
+    }
 
     const isDraftLike =
       current.status === 'DRAFT' || current.status === 'UNDER_DRAFT_REVIEW';
@@ -1937,7 +2052,10 @@ export class ReportsService {
      * CLIENT submission fields.
      */
     if (internalCreatorMayActAsClient) {
-      const bad = allowedForRole('CLIENT', fieldKeys);
+      const bad =
+        current.formType === 'ENVIRONMENTAL'
+          ? fieldKeys.filter((f) => !environmentalFieldAllowed('CLIENT', f))
+          : allowedForRole('CLIENT', fieldKeys);
 
       if (bad.length) {
         throw new ForbiddenException(
@@ -1945,7 +2063,10 @@ export class ReportsService {
         );
       }
     } else if (!clientMayEditDraft && !systemAdminMayEditDraft) {
-      const bad = allowedForRole(user.role, fieldKeys);
+      const bad =
+        current.formType === 'ENVIRONMENTAL'
+          ? fieldKeys.filter((f) => !environmentalFieldAllowed(user.role, f))
+          : allowedForRole(user.role, fieldKeys);
 
       if (bad.length) {
         throw new ForbiddenException(`You cannot edit: ${bad.join(', ')}`);
@@ -2219,6 +2340,36 @@ export class ReportsService {
         await updateDetailsByType(tx, current.formType, id, details);
       }
 
+      if (current.formType === 'ENVIRONMENTAL' && fieldKeys.length) {
+        const old = pickDetails(current);
+        await tx.auditTrail.create({
+          data: {
+            action: 'REPORT_UPDATED',
+            entity: current.formType,
+            entityId: id,
+            userId: user.userId,
+            role: user.role,
+            ipAddress: (ctx as any).ip ?? null,
+            clientCode: current.clientCode,
+            formNumber: current.formNumber,
+            reportNumber: current.reportNumber,
+            formType: current.formType,
+            details: String(
+              reasonFromCtxOrBody || 'Saving Environmental submission',
+            ),
+            changes: JSON.parse(
+              JSON.stringify(
+                Object.fromEntries(
+                  fieldKeys.map((k) => [
+                    k,
+                    { old: old?.[k] ?? null, new: details[k] ?? null },
+                  ]),
+                ),
+              ),
+            ),
+          },
+        });
+      }
       await this.syncDashboardRootInsideTransaction(tx, id);
 
       const result = await tx.report.findUnique({
@@ -2227,6 +2378,7 @@ export class ReportsService {
           microMix: true,
           microMixWater: true,
           sterility: true,
+          environmental: true,
           ape: true,
         },
       });
@@ -2287,7 +2439,11 @@ export class ReportsService {
     if (patchIn.status) {
       this.reportsGateway.notifyStatusChange(id, patchIn.status);
     } else {
-      this.reportsGateway.notifyReportUpdate(updated);
+      this.reportsGateway.notifyReportUpdate(
+        updated.formType === 'ENVIRONMENTAL'
+          ? { id: updated.id, formType: updated.formType }
+          : updated,
+      );
     }
 
     if (patchIn.status && prevStatus !== String(patchIn.status)) {
@@ -2313,9 +2469,11 @@ export class ReportsService {
             ? 'micro-mix-water'
             : current.formType === 'STERILITY'
               ? 'sterility'
-              : current.formType === 'APE'
-                ? 'ape'
-                : 'micro-mix';
+              : current.formType === 'ENVIRONMENTAL'
+                ? 'environmental'
+                : current.formType === 'APE'
+                  ? 'ape'
+                  : 'micro-mix';
 
       const clientCode = current.clientCode ?? null;
       const clientName = pickDetails(current)?.client ?? '-';
@@ -2441,7 +2599,7 @@ export class ReportsService {
   }
 
   // async updateStatus(
-  //   user: { userId: string; role: UserRole },
+  //   user: { userId: string; role: UserRole; clientCode?: string },
   //   id: string,
   //   status: ReportStatus,
   // ) {
@@ -2449,7 +2607,7 @@ export class ReportsService {
   // }
 
   async updateStatus(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     body: {
       status: ReportStatus;
@@ -2462,7 +2620,7 @@ export class ReportsService {
   }
 
   async changeStatus(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     input: ChangeStatusInput,
   ) {
@@ -2473,12 +2631,18 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
     if (!current) throw new NotFoundException('Report not found');
     this.assertLegacyReport(current);
 
+    assertEnvironmentalAccess(user, current);
+    if (current.formType === 'ENVIRONMENTAL')
+      throw new BadRequestException(
+        'Use the Environmental submission status action',
+      );
     const prevStatus = current.status;
 
     if (!['ADMIN', 'SYSTEMADMIN', 'QA', 'MICRO', 'MC'].includes(user.role)) {
@@ -2646,6 +2810,7 @@ export class ReportsService {
           microMix: true,
           microMixWater: true,
           sterility: true,
+          environmental: true,
           ape: true,
         },
       });
@@ -2735,7 +2900,7 @@ export class ReportsService {
     return this.addCreatorName(flat);
   }
 
-  async findAll() {
+  async findAll(actor?: { role: UserRole; clientCode?: string }) {
     const rows = await this.prisma.report.findMany({
       where: { formType: { not: FormType.SYSTEM_SUITABILITY } },
       orderBy: { createdAt: 'desc' },
@@ -2743,10 +2908,21 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
-    return rows.map(flattenReport);
+    return rows
+      .filter((r) => {
+        if (r.formType !== 'ENVIRONMENTAL') return true;
+        try {
+          assertEnvironmentalAccess(actor, r);
+          return true;
+        } catch {
+          return false;
+        }
+      })
+      .map(flattenReport);
   }
 
   // ----------------------------
@@ -2784,7 +2960,7 @@ export class ReportsService {
 
   // POST /reports/:id/corrections
   async createCorrections(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     body: {
       items: {
@@ -2813,6 +2989,7 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
@@ -2832,7 +3009,47 @@ export class ReportsService {
     if (!mayRequest.includes(user.role))
       throw new ForbiddenException('Not allowed');
 
+    assertEnvironmentalAccess(user, report);
     const d = pickDetails(report);
+    if (report.formType === 'ENVIRONMENTAL') {
+      if (
+        !['SUBMITTED_BY_CLIENT', 'UNDER_TESTING_REVIEW'].includes(
+          report.status,
+        ) ||
+        !['CHANGE_REQUESTED', 'CORRECTION_REQUESTED'].includes(
+          String(body.targetStatus),
+        ) ||
+        body.expectedVersion !== report.version ||
+        (body.workflowReturnStatus ?? body.previousStatus ?? report.status) !==
+          report.status
+      )
+        throw new BadRequestException(
+          'Invalid or stale Environmental correction request',
+        );
+      if (
+        ![
+          'CLIENT',
+          'MICRO',
+          'MC',
+          'ADMIN',
+          'QA',
+          'SYSTEMADMIN',
+          'FRONTDESK',
+        ].includes(user.role) ||
+        body.items.some(
+          (it) =>
+            !environmentalCorrectionKey(d, it.fieldKey) ||
+            !String(it.message ?? '').trim(),
+        )
+      )
+        throw new BadRequestException('Invalid Environmental correction field');
+      body.items = body.items.map((it) => ({
+        ...it,
+        oldValue: JSON.parse(
+          JSON.stringify(environmentalValue(d, it.fieldKey) ?? null),
+        ),
+      }));
+    }
     if (!d)
       throw new BadRequestException('Details row missing for this report');
 
@@ -2900,24 +3117,29 @@ export class ReportsService {
     return nextCorrections;
   }
 
-  async listCorrections(id: string) {
+  async listCorrections(
+    id: string,
+    actor?: { role: UserRole; clientCode?: string },
+  ) {
     const report = await this.prisma.report.findUnique({
       where: { id },
       include: {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
     if (!report) throw new NotFoundException('Report not found');
     this.assertLegacyReport(report);
+    assertEnvironmentalAccess(actor, report);
     const d = pickDetails(report);
     return this._getCorrectionsArray(d);
   }
 
   async resolveCorrection(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     cid: string,
     body: { resolutionNote?: string },
@@ -2928,6 +3150,7 @@ export class ReportsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
@@ -2938,6 +3161,36 @@ export class ReportsService {
     const arr = this._getCorrectionsArray(d);
     const idx = arr.findIndex((c) => c.id === cid);
     if (idx < 0) throw new NotFoundException('Correction not found');
+    assertEnvironmentalAccess(user, report);
+    if (report.formType === 'ENVIRONMENTAL') {
+      const correction = arr[idx];
+      if (
+        !['UNDER_CHANGE_UPDATE', 'UNDER_CORRECTION_UPDATE'].includes(
+          report.status,
+        ) ||
+        correction.status !== 'OPEN'
+      )
+        throw new ForbiddenException(
+          'Correction has not been approved or is already resolved',
+        );
+      if (
+        !environmentalFieldAllowed(user.role, correction.fieldKey.split(':')[0])
+      )
+        throw new ForbiddenException('Cannot resolve this field');
+      if (
+        user.role !== 'SYSTEMADMIN' &&
+        JSON.stringify(environmentalValue(d, correction.fieldKey) ?? null) ===
+          JSON.stringify(correction.oldValue ?? null)
+      )
+        throw new BadRequestException(
+          'Save the corrected value before resolving',
+        );
+      if (
+        user.role === 'SYSTEMADMIN' &&
+        !String(body.resolutionNote ?? '').trim()
+      )
+        throw new BadRequestException('Resolution reason required');
+    }
 
     const allowedResolvers: UserRole[] = [
       'CLIENT',
@@ -3077,6 +3330,7 @@ export class ReportsService {
     });
     if (!report) throw new NotFoundException('Report not found');
     this.assertLegacyReport(report);
+    assertEnvironmentalAccess(user, report);
     return report;
   }
 
@@ -3112,8 +3366,28 @@ export class ReportsService {
   }
 
   // reports.service.ts
-  async listAttachments(id: string) {
-    await this.findReportOrThrow(null, id);
+  async listAttachments(id: string, actor?: any) {
+    const report = await this.findReportOrThrow(actor, id);
+    if (report.formType === 'ENVIRONMENTAL')
+      return this.prisma.attachment.findMany({
+        where: {
+          reportId: id,
+          deletedAt: null,
+          visibility: {
+            in:
+              actor.role === 'CLIENT'
+                ? ['ALL', 'CLIENT_ONLY']
+                : ['ALL', 'LAB_ONLY'],
+          },
+        },
+        select: {
+          id: true,
+          filename: true,
+          kind: true,
+          visibility: true,
+          createdAt: true,
+        },
+      });
     return this.attachments.listForReport(id);
   }
 
@@ -3132,7 +3406,7 @@ export class ReportsService {
   }
 
   private suitabilityActor(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     ip?: string,
   ): Actor {
     if (!user?.userId || !user?.role)
@@ -3145,7 +3419,7 @@ export class ReportsService {
   }
 
   suitabilitySources(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     q: unknown,
     page: unknown,
     ip?: string,
@@ -3153,14 +3427,14 @@ export class ReportsService {
     return this.suitability.sources(this.suitabilityActor(user, ip), q, page);
   }
   suitabilitySource(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     ip?: string,
   ) {
     return this.suitability.source(this.suitabilityActor(user, ip), id);
   }
   suitabilityList(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     q: unknown,
     page: unknown,
     ip?: string,
@@ -3168,14 +3442,14 @@ export class ReportsService {
     return this.suitability.list(this.suitabilityActor(user, ip), q, page);
   }
   suitabilityGet(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     ip?: string,
   ) {
     return this.suitability.get(this.suitabilityActor(user, ip), id);
   }
   async suitabilityAttachments(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     ip?: string,
   ) {
@@ -3195,7 +3469,7 @@ export class ReportsService {
   }
 
   async suitabilityAttachmentFile(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     attachmentId: string,
     ip?: string,
@@ -3205,21 +3479,21 @@ export class ReportsService {
   }
 
   suitabilityCreate(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     body: unknown,
     ip?: string,
   ) {
     return this.suitability.create(this.suitabilityActor(user, ip), body);
   }
   suitabilityCreateBatch(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     body: unknown,
     ip?: string,
   ) {
     return this.suitability.createBatch(this.suitabilityActor(user, ip), body);
   }
   suitabilityUpdate(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     body: unknown,
     ip?: string,
@@ -3227,7 +3501,7 @@ export class ReportsService {
     return this.suitability.update(this.suitabilityActor(user, ip), id, body);
   }
   suitabilitySign(
-    user: { userId: string; role: UserRole },
+    user: { userId: string; role: UserRole; clientCode?: string },
     id: string,
     body: unknown,
     ip?: string,
@@ -5038,6 +5312,7 @@ async function clientReleaseSourceForm(
     microMix: true,
     microMixWater: true,
     sterility: true,
+    environmental: true,
     ape: true,
   } as const;
   let r = await db.report.findFirst({

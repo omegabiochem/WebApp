@@ -52,6 +52,7 @@ function deptForFormType(formType: FormType) {
     formType === 'MICRO_MIX' ||
     formType === 'MICRO_MIX_WATER' ||
     formType === 'STERILITY' ||
+    formType === 'ENVIRONMENTAL' ||
     formType === 'APE'
   ) {
     return 'MICRO';
@@ -288,6 +289,7 @@ function rolesForLabByFormType(formType: FormType): UserRole[] {
     formType === 'MICRO_MIX' ||
     formType === 'MICRO_MIX_WATER' ||
     formType === 'STERILITY' ||
+    formType === 'ENVIRONMENTAL' ||
     formType === 'APE'
   ) {
     return uniqueRoles(['ADMIN', 'QA', 'SYSTEMADMIN', 'MC', 'MICRO']);
@@ -305,6 +307,7 @@ function rolesForWorkingLabByFormType(formType: FormType): UserRole[] {
     formType === 'MICRO_MIX' ||
     formType === 'MICRO_MIX_WATER' ||
     formType === 'STERILITY' ||
+    formType === 'ENVIRONMENTAL' ||
     formType === 'APE'
   ) {
     return uniqueRoles(['MICRO', 'MC']);
@@ -342,6 +345,8 @@ function buildFrontendReportUrl(args: {
     case 'MICRO_MIX_WATER':
       return `/reports/micro-mix-water/${args.reportId}`;
 
+    case 'ENVIRONMENTAL':
+      return `/reports/environmental/${args.reportId}`;
     case 'STERILITY':
       return `/reports/sterility/${args.reportId}`;
 
@@ -425,6 +430,8 @@ function isClientCorrectionField(formType: FormType, fieldKey: string) {
   const raw = String(fieldKey ?? '').trim();
   const key = normalizeCorrectionFieldKey(raw);
 
+  if (formType === 'ENVIRONMENTAL')
+    return ['client', 'dateSent', 'samples', 'comments'].includes(key);
   const commonClientFields = new Set([
     'client',
     'dateSent',
@@ -620,6 +627,7 @@ export class ReportNotificationsService {
         microMix: true,
         microMixWater: true,
         sterility: true,
+        environmental: true,
         ape: true,
       },
     });
@@ -629,6 +637,7 @@ export class ReportNotificationsService {
     openItems.push(...getOpenCorrectionItemsFromDetails(report?.microMix));
     openItems.push(...getOpenCorrectionItemsFromDetails(report?.microMixWater));
     openItems.push(...getOpenCorrectionItemsFromDetails(report?.sterility));
+    openItems.push(...getOpenCorrectionItemsFromDetails(report?.environmental));
     openItems.push(...getOpenCorrectionItemsFromDetails(report?.ape));
 
     // APE parent status may be changed while corrections are stored on child reports.

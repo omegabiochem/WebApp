@@ -1028,20 +1028,45 @@ export default function MCDashboard() {
 
   // Only API queries are debounced; input fields and saved filters remain responsive.
   const [debouncedTypedFilters, setDebouncedTypedFilters] = useState<string[]>([
-    searchClient, searchReport, search, formNoFrom, formNoTo, reportNoFrom, reportNoTo,
+    searchClient,
+    searchReport,
+    search,
+    formNoFrom,
+    formNoTo,
+    reportNoFrom,
+    reportNoTo,
   ]);
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedTypedFilters([
-        searchClient, searchReport, search, formNoFrom, formNoTo, reportNoFrom, reportNoTo,
+        searchClient,
+        searchReport,
+        search,
+        formNoFrom,
+        formNoTo,
+        reportNoFrom,
+        reportNoTo,
       ]);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [searchClient, searchReport, search, formNoFrom, formNoTo, reportNoFrom, reportNoTo]);
-  const [debouncedClient, debouncedReport, debouncedSearch,
-    debouncedFormFrom, debouncedFormTo,
-    debouncedReportFrom, debouncedReportTo] = debouncedTypedFilters;
-
+  }, [
+    searchClient,
+    searchReport,
+    search,
+    formNoFrom,
+    formNoTo,
+    reportNoFrom,
+    reportNoTo,
+  ]);
+  const [
+    debouncedClient,
+    debouncedReport,
+    debouncedSearch,
+    debouncedFormFrom,
+    debouncedFormTo,
+    debouncedReportFrom,
+    debouncedReportTo,
+  ] = debouncedTypedFilters;
 
   const [sortBy, setSortBy] = useState<
     | "dateSent"
@@ -1556,11 +1581,14 @@ export default function MCDashboard() {
     if (dateRange.from) params.set("from", dateRange.from);
     if (dateRange.to) params.set("to", dateRange.to);
 
-    if (debouncedFormFrom.trim()) params.set("formFrom", debouncedFormFrom.trim());
+    if (debouncedFormFrom.trim())
+      params.set("formFrom", debouncedFormFrom.trim());
     if (debouncedFormTo.trim()) params.set("formTo", debouncedFormTo.trim());
 
-    if (debouncedReportFrom.trim()) params.set("reportFrom", debouncedReportFrom.trim());
-    if (debouncedReportTo.trim()) params.set("reportTo", debouncedReportTo.trim());
+    if (debouncedReportFrom.trim())
+      params.set("reportFrom", debouncedReportFrom.trim());
+    if (debouncedReportTo.trim())
+      params.set("reportTo", debouncedReportTo.trim());
 
     return api<{
       rows: UnifiedRow[];
@@ -4051,9 +4079,9 @@ export default function MCDashboard() {
     };
   }, [selectedReport?.id, selectedReport?.kind, selectedReport?.formType]);
 
-if (!colsHydrated || !pinsHydrated || !correctionDiscardHydrated) {
-  return <div className="p-6 text-slate-500">Loading dashboard…</div>;
-}
+  if (!colsHydrated || !pinsHydrated || !correctionDiscardHydrated) {
+    return <div className="p-6 text-slate-500">Loading dashboard…</div>;
+  }
 
   function openSelectedForCorrection(kinds: CorrectionLaunchKind[]) {
     const selected = selectedReportObjects;

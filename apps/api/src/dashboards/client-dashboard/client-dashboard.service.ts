@@ -82,6 +82,8 @@ function mapFormFilter(form?: string): FormType | undefined {
     case 'MICROWATER':
     case 'MICRO_WATER':
       return 'MICRO_MIX_WATER';
+    case 'ENVIRONMENTAL':
+      return 'ENVIRONMENTAL';
     case 'STERILITY':
       return 'STERILITY';
     case 'CHEMISTRY':
@@ -145,7 +147,13 @@ export class ClientDashboardService {
         {
           sourceType: 'MICRO_REPORT',
           formType: {
-            in: ['MICRO_MIX', 'MICRO_MIX_WATER', 'STERILITY', 'APE'],
+            in: [
+              'MICRO_MIX',
+              'MICRO_MIX_WATER',
+              'STERILITY',
+              'APE',
+              'ENVIRONMENTAL',
+            ],
           },
         },
         {

@@ -223,6 +223,8 @@ function isClientCorrectionField(formType: FormType, fieldKey: string) {
   const raw = String(fieldKey ?? '').trim();
   const key = normalizeCorrectionFieldKey(raw);
 
+  if (formType === 'ENVIRONMENTAL')
+    return ['client', 'dateSent', 'samples', 'comments'].includes(key);
   const commonClientFields = new Set([
     'client',
     'dateSent',
@@ -646,7 +648,9 @@ export class WorkflowReminderService {
             ? 'sterility'
             : formType === 'APE'
               ? 'ape'
-              : 'micro-mix';
+              : formType === 'ENVIRONMENTAL'
+                ? 'environmental'
+                : 'micro-mix';
 
     return `${base}/reports/${slug}/${sourceId}`;
   }
@@ -1054,6 +1058,7 @@ export class WorkflowReminderService {
           microMix: true,
           microMixWater: true,
           sterility: true,
+          environmental: true,
           ape: true,
         },
       });
@@ -1063,6 +1068,9 @@ export class WorkflowReminderService {
         ...getOpenCorrectionItemsFromDetails(report?.microMixWater),
       );
       openItems.push(...getOpenCorrectionItemsFromDetails(report?.sterility));
+      openItems.push(
+        ...getOpenCorrectionItemsFromDetails(report?.environmental),
+      );
       openItems.push(...getOpenCorrectionItemsFromDetails(report?.ape));
 
       // APE parent may have correction fields stored on APE child reports.
